@@ -1010,12 +1010,14 @@ class JournalFileStorage:
     Args:
         file_path: Path to the journal log file.
         apply_discard: If True, apply discard operations when reading the storage. Journal logs are written regardless of this option.
+        grace_period: Seconds an existing lock file may stay unchanged before it is forcibly released, e.g. when the process holding it was killed. If None, wait for the lock forever.
     """
     def __init__(
         self,
         file_path: str,
         *,
         apply_discard: bool = False,
+        grace_period: float | None = 30.0,
     ) -> None: ...
     def create_new_study(
         self, study_name: str, directions: list[StudyDirection]

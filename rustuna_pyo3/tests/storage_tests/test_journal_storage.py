@@ -221,3 +221,23 @@ def test_optuna_journal_user_attrs_are_readable() -> None:
         assert rustuna_study.user_attrs == {"tags": ["a", "b"], "name": "foo"}
         assert trials[0].user_attrs == {"count": 3, "label": "foo"}
         assert trials[1].user_attrs == {"stats": {"n_calls": 5}}
+
+
+def test_journal_file_storage_releases_a_stale_lock() -> None:
+    with tempfile.TemporaryDirectory() as workdir:
+        file_path = f"{workdir}/test.journal"
+        storage = rustuna.storages.JournalFileStorage(file_path, grace_period=0.1)
+        os.symlink(file_path, f"{file_path}.lock")
+
+        rustuna.create_study(study_name="test", storage=storage)
+
+        assert not os.path.lexists(f"{file_path}.lock")
+
+
+@pytest.mark.parametrize("grace_period", [0.0, -1.0, float("nan")])
+def test_journal_file_storage_rejects_invalid_grace_period(grace_period: float) -> None:
+    with tempfile.TemporaryDirectory() as workdir:
+        with pytest.raises(ValueError, match="grace_period"):
+            rustuna.storages.JournalFileStorage(
+                f"{workdir}/test.journal", grace_period=grace_period
+            )

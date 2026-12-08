@@ -1,11 +1,15 @@
+use std::path::Path;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
 use rustuna_core::attr::AttrFormat;
 use rustuna_core::storage::Storage;
-use rustuna_storage::journal::file::JournalFileBackend;
+use rustuna_storage::journal::file::{
+    default_journal_file_lock, JournalFileBackend, DEFAULT_LOCK_GRACE_PERIOD,
+};
 use rustuna_storage::journal::storage::{JournalStorage, JournalStorageOptions};
 
 use crate::distribution::PyDistribution;
@@ -29,9 +33,21 @@ impl PyJournalFileStorage {
 #[pymethods]
 impl PyJournalFileStorage {
     #[new]
-    #[pyo3(signature = (file_path, *, apply_discard = false))]
-    fn py_new(file_path: &str, apply_discard: bool) -> PyResult<Self> {
-        let backend = JournalFileBackend::new(file_path, None).map_err(|e| {
+    #[pyo3(signature = (file_path, *, apply_discard = false, grace_period = Some(DEFAULT_LOCK_GRACE_PERIOD.as_secs_f64())))]
+    fn py_new(file_path: &str, apply_discard: bool, grace_period: Option<f64>) -> PyResult<Self> {
+        let grace_period = grace_period
+            .map(|secs| {
+                if secs.is_finite() && secs > 0.0 {
+                    Ok(Duration::from_secs_f64(secs))
+                } else {
+                    Err(PyValueError::new_err(format!(
+                        "grace_period must be a positive number, but got {secs}."
+                    )))
+                }
+            })
+            .transpose()?;
+        let lock = default_journal_file_lock(Path::new(file_path), grace_period);
+        let backend = JournalFileBackend::new(file_path, Some(lock)).map_err(|e| {
             PyRuntimeError::new_err(format!("Failed to create journal file: {e:?}"))
         })?;
         let storage = JournalStorage::new_with_options(
