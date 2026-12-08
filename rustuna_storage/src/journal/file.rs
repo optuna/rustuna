@@ -1,10 +1,10 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 #[cfg(target_os = "macos")]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustuna_core::{Error, ErrorKind, Result};
 use serde::Serialize;
@@ -14,6 +14,9 @@ use super::{JournalBackend, JournalLog};
 const LOCK_FILE_SUFFIX: &str = ".lock";
 const RENAME_FILE_SUFFIX: &str = ".rename";
 const LOG_OFFSET_CHECKPOINT_INTERVAL: usize = 4096;
+/// Default time an existing lock may stay unchanged before it is forcibly released.
+pub const DEFAULT_LOCK_GRACE_PERIOD: Duration = Duration::from_secs(30);
+const LOCK_WAIT_WARNING_INTERVAL: Duration = Duration::from_secs(10);
 
 fn fsync_file(file: &File) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
@@ -202,6 +205,7 @@ impl JournalBackend for JournalFileBackend {
         let _guard = JournalFileLockGuard::new(self.lock.as_ref())?;
         let what_to_write = encode_logs(logs)?;
         let mut file = OpenOptions::new()
+            .read(true)
             .append(true)
             .open(&self.file_path)
             .map_err(|e| {
@@ -210,6 +214,18 @@ impl JournalBackend for JournalFileBackend {
                     format!("Failed to open a file: {e}"),
                 )
             })?;
+        let truncated = truncate_incomplete_trailing_log(&mut file).map_err(|e| {
+            Error::with_reason(
+                ErrorKind::StorageError,
+                format!("Failed to truncate an incomplete log: {e}"),
+            )
+        })?;
+        if truncated > 0 {
+            eprintln!(
+                "Warning: Removed an incomplete log of {truncated} bytes at the end of {}.",
+                self.file_path.display()
+            );
+        }
         file.write_all(&what_to_write).map_err(|e| {
             Error::with_reason(
                 ErrorKind::StorageError,
@@ -226,6 +242,37 @@ impl JournalBackend for JournalFileBackend {
     }
 }
 
+fn truncate_incomplete_trailing_log(file: &mut File) -> std::io::Result<u64> {
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(0);
+    }
+    let mut last_byte = [0u8; 1];
+    file.seek(SeekFrom::Start(len - 1))?;
+    file.read_exact(&mut last_byte)?;
+    if last_byte[0] == b'\n' {
+        return Ok(0);
+    }
+
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut end = len;
+    let new_len = loop {
+        let start = end.saturating_sub(buf.len() as u64);
+        let chunk = &mut buf[..(end - start) as usize];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(chunk)?;
+        if let Some(i) = chunk.iter().rposition(|&b| b == b'\n') {
+            break start + i as u64 + 1;
+        }
+        if start == 0 {
+            break 0;
+        }
+        end = start;
+    };
+    file.set_len(new_len)?;
+    Ok(len - new_len)
+}
+
 /// Lock implementation based on symlink creation.
 ///
 /// This lock creates a symlink next to the journal file and removes it when the lock is released.
@@ -233,19 +280,30 @@ impl JournalBackend for JournalFileBackend {
 /// where symlink creation provides a more portable inter-process exclusion mechanism than
 /// exclusive file creation.
 #[cfg(unix)]
+#[derive(Clone, Debug)]
 pub struct JournalFileSymlinkLock {
     lock_target_file: PathBuf,
     lock_file: PathBuf,
+    grace_period: Option<Duration>,
 }
 
 #[cfg(unix)]
 impl JournalFileSymlinkLock {
-    /// Creates a symlink-based lock next to the journal file.
+    /// Creates a symlink-based lock next to the journal file with [`DEFAULT_LOCK_GRACE_PERIOD`].
     pub fn new(filepath: impl AsRef<Path>) -> Self {
+        Self::with_grace_period(filepath, Some(DEFAULT_LOCK_GRACE_PERIOD))
+    }
+
+    /// Creates a symlink-based lock next to the journal file.
+    ///
+    /// An existing lock that stays unchanged for `grace_period` is forcibly released, e.g. when
+    /// the process holding it was killed. `None` waits for it forever.
+    pub fn with_grace_period(filepath: impl AsRef<Path>, grace_period: Option<Duration>) -> Self {
         let filepath = filepath.as_ref().to_path_buf();
         JournalFileSymlinkLock {
             lock_target_file: filepath.clone(),
             lock_file: PathBuf::from(format!("{}{}", filepath.display(), LOCK_FILE_SUFFIX)),
+            grace_period,
         }
     }
 }
@@ -255,21 +313,58 @@ impl JournalFileLock for JournalFileSymlinkLock {
     /// Acquires the lock by creating a symlink in a blocking retry loop.
     fn acquire(&self) -> Result<()> {
         let mut sleep_secs = 0.001f64;
+        let mut last_update_time = Instant::now();
+        let mut last_warning_time = Instant::now();
+        let mut mtime: Option<SystemTime> = None;
         loop {
-            match std::os::unix::fs::symlink(&self.lock_target_file, &self.lock_file) {
+            let err = match std::os::unix::fs::symlink(&self.lock_target_file, &self.lock_file) {
                 Ok(_) => return Ok(()),
-                Err(err) => {
-                    if err.kind() == std::io::ErrorKind::AlreadyExists {
-                        thread::sleep(Duration::from_secs_f64(sleep_secs));
-                        sleep_secs = (sleep_secs * 2.0).min(1.0);
+                Err(err) => err,
+            };
+            if err.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(Error::with_reason(
+                    ErrorKind::StorageError,
+                    format!(
+                        "Failed to create the lock file {}: {err}",
+                        self.lock_file.display()
+                    ),
+                ));
+            }
+
+            if last_warning_time.elapsed() > LOCK_WAIT_WARNING_INTERVAL {
+                eprintln!(
+                    "Warning: It is taking longer than {} seconds to acquire the lock file: {} Retrying...",
+                    LOCK_WAIT_WARNING_INTERVAL.as_secs(),
+                    self.lock_file.display()
+                );
+                last_warning_time = Instant::now();
+            }
+
+            if let Some(grace_period) = self.grace_period {
+                let Ok(current_mtime) = fs::metadata(&self.lock_file).and_then(|m| m.modified())
+                else {
+                    continue;
+                };
+                if mtime != Some(current_mtime) {
+                    mtime = Some(current_mtime);
+                    last_update_time = Instant::now();
+                }
+
+                if last_update_time.elapsed() > grace_period {
+                    eprintln!(
+                        "Warning: The existing lock file {} has not been released for an extended period. Forcibly releasing the lock file.",
+                        self.lock_file.display()
+                    );
+                    last_warning_time = Instant::now();
+                    if self.release().is_err() {
                         continue;
                     }
-                    return Err(Error::with_reason(
-                        ErrorKind::StorageError,
-                        "Failed to create a symlink filej",
-                    ));
+                    sleep_secs = 0.001;
                 }
             }
+
+            thread::sleep(Duration::from_secs_f64(sleep_secs));
+            sleep_secs = (sleep_secs * 2.0).min(1.0);
         }
     }
 
@@ -309,16 +404,28 @@ impl JournalFileLock for JournalFileSymlinkLock {
 /// This lock creates a dedicated lock file with exclusive open semantics and removes it when the
 /// lock is released. Similar to Optuna's open-based journal lock, this variant is suitable for
 /// environments where `O_EXCL` style file creation can be relied on for process synchronization.
+#[derive(Clone, Debug)]
 pub struct JournalFileOpenLock {
     lock_file: PathBuf,
+    grace_period: Option<Duration>,
 }
 
 impl JournalFileOpenLock {
-    /// Creates an open-file-based lock next to the journal file.
+    /// Creates an open-file-based lock next to the journal file with
+    /// [`DEFAULT_LOCK_GRACE_PERIOD`].
     pub fn new(filepath: impl AsRef<Path>) -> Self {
+        Self::with_grace_period(filepath, Some(DEFAULT_LOCK_GRACE_PERIOD))
+    }
+
+    /// Creates an open-file-based lock next to the journal file.
+    ///
+    /// An existing lock that stays unchanged for `grace_period` is forcibly released, e.g. when
+    /// the process holding it was killed. `None` waits for it forever.
+    pub fn with_grace_period(filepath: impl AsRef<Path>, grace_period: Option<Duration>) -> Self {
         let filepath = filepath.as_ref().to_path_buf();
         JournalFileOpenLock {
             lock_file: PathBuf::from(format!("{}{}", filepath.display(), LOCK_FILE_SUFFIX)),
+            grace_period,
         }
     }
 }
@@ -327,22 +434,62 @@ impl JournalFileLock for JournalFileOpenLock {
     /// Acquires the lock by creating the lock file in a blocking retry loop.
     fn acquire(&self) -> Result<()> {
         let mut sleep_secs = 0.001f64;
+        let mut last_update_time = Instant::now();
+        let mut last_warning_time = Instant::now();
+        let mut mtime: Option<SystemTime> = None;
         loop {
-            let res = OpenOptions::new()
+            let err = match OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(&self.lock_file);
-            match res {
+                .open(&self.lock_file)
+            {
                 Ok(_) => return Ok(()),
-                Err(err) => {
-                    if err.kind() == std::io::ErrorKind::AlreadyExists {
-                        thread::sleep(Duration::from_secs_f64(sleep_secs));
-                        sleep_secs = (sleep_secs * 2.0).min(1.0);
+                Err(err) => err,
+            };
+            if err.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(Error::with_reason(
+                    ErrorKind::StorageError,
+                    format!(
+                        "Failed to create the lock file {}: {err}",
+                        self.lock_file.display()
+                    ),
+                ));
+            }
+
+            if last_warning_time.elapsed() > LOCK_WAIT_WARNING_INTERVAL {
+                eprintln!(
+                    "Warning: It is taking longer than {} seconds to acquire the lock file: {} Retrying...",
+                    LOCK_WAIT_WARNING_INTERVAL.as_secs(),
+                    self.lock_file.display()
+                );
+                last_warning_time = Instant::now();
+            }
+
+            if let Some(grace_period) = self.grace_period {
+                let Ok(current_mtime) = fs::metadata(&self.lock_file).and_then(|m| m.modified())
+                else {
+                    continue;
+                };
+                if mtime != Some(current_mtime) {
+                    mtime = Some(current_mtime);
+                    last_update_time = Instant::now();
+                }
+
+                if last_update_time.elapsed() > grace_period {
+                    eprintln!(
+                        "Warning: The existing lock file {} has not been released for an extended period. Forcibly releasing the lock file.",
+                        self.lock_file.display()
+                    );
+                    last_warning_time = Instant::now();
+                    if self.release().is_err() {
                         continue;
                     }
-                    return Err(Error::with_reason(ErrorKind::StorageError, err.to_string()));
+                    sleep_secs = 0.001;
                 }
             }
+
+            thread::sleep(Duration::from_secs_f64(sleep_secs));
+            sleep_secs = (sleep_secs * 2.0).min(1.0);
         }
     }
 
@@ -667,5 +814,91 @@ mod tests {
         assert_eq!(num_read, 2);
         assert_eq!(backend.latest_log_number, 2);
         Ok(())
+    }
+
+    #[test]
+    fn append_logs_removes_an_incomplete_trailing_log() -> Result<()> {
+        let dir =
+            TempDir::new().map_err(|e| Error::with_reason(ErrorKind::Unexpected, e.to_string()))?;
+        let path = dir.path().join("journal.log");
+        let mut backend = JournalFileBackend::new(&path, None)?;
+        backend.append_logs(&[test_log(0)])?;
+
+        let incomplete_log = encode_logs(&[test_log(1)])?;
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .map_err(|e| Error::with_reason(ErrorKind::Unexpected, e.to_string()))?;
+        file.write_all(&incomplete_log[..incomplete_log.len() / 2])
+            .map_err(|e| Error::with_reason(ErrorKind::Unexpected, e.to_string()))?;
+        drop(file);
+
+        backend.append_logs(&[test_log(2)])?;
+
+        let mut worker_ids = Vec::new();
+        backend.read_logs(0, &mut |log| {
+            worker_ids.push(log.worker_id);
+            Ok(())
+        })?;
+        assert_eq!(worker_ids, vec!["worker-0", "worker-2"]);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_lock_releases_a_stale_lock_after_grace_period() -> Result<()> {
+        let dir =
+            TempDir::new().map_err(|e| Error::with_reason(ErrorKind::Unexpected, e.to_string()))?;
+        let path = dir.path().join("journal.log");
+        File::create(&path)
+            .map_err(|e| Error::with_reason(ErrorKind::Unexpected, e.to_string()))?;
+        let lock =
+            JournalFileSymlinkLock::with_grace_period(&path, Some(Duration::from_millis(100)));
+        std::os::unix::fs::symlink(&path, &lock.lock_file)
+            .map_err(|e| Error::with_reason(ErrorKind::Unexpected, e.to_string()))?;
+
+        lock.acquire()?;
+        lock.release()
+    }
+
+    #[test]
+    fn open_lock_releases_a_stale_lock_after_grace_period() -> Result<()> {
+        let dir =
+            TempDir::new().map_err(|e| Error::with_reason(ErrorKind::Unexpected, e.to_string()))?;
+        let path = dir.path().join("journal.log");
+        File::create(&path)
+            .map_err(|e| Error::with_reason(ErrorKind::Unexpected, e.to_string()))?;
+        let lock = JournalFileOpenLock::with_grace_period(&path, Some(Duration::from_millis(100)));
+        File::create(&lock.lock_file)
+            .map_err(|e| Error::with_reason(ErrorKind::Unexpected, e.to_string()))?;
+
+        lock.acquire()?;
+        lock.release()
+    }
+
+    #[test]
+    fn lock_without_grace_period_waits_until_the_lock_is_removed() -> Result<()> {
+        let dir =
+            TempDir::new().map_err(|e| Error::with_reason(ErrorKind::Unexpected, e.to_string()))?;
+        let path = dir.path().join("journal.log");
+        File::create(&path)
+            .map_err(|e| Error::with_reason(ErrorKind::Unexpected, e.to_string()))?;
+        let lock = JournalFileOpenLock::with_grace_period(&path, None);
+        let lock_file = lock.lock_file.clone();
+        File::create(&lock_file)
+            .map_err(|e| Error::with_reason(ErrorKind::Unexpected, e.to_string()))?;
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
+            let result = lock.acquire().and_then(|()| lock.release());
+            let _ = sender.send(());
+            result
+        });
+        assert!(receiver.recv_timeout(Duration::from_millis(300)).is_err());
+
+        fs::remove_file(&lock_file)
+            .map_err(|e| Error::with_reason(ErrorKind::Unexpected, e.to_string()))?;
+        assert!(receiver.recv_timeout(Duration::from_secs(5)).is_ok());
+        handle.join().expect("the waiting thread panicked")
     }
 }
