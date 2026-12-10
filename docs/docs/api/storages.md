@@ -15,3 +15,13 @@
 ::: rustuna.storages.StorageProtocol
 
 ::: rustuna.storages.CachedStorageBackend
+
+## Journal File Locks
+
+Lock objects for [JournalFileStorage][rustuna.storages.JournalFileStorage] live in `rustuna.storages.journal`, the same module path as in Optuna.
+
+::: rustuna.storages.journal.JournalFileSymlinkLock
+
+::: rustuna.storages.journal.JournalFileOpenLock
+
+::: rustuna.storages.journal.JournalFileLockProtocol

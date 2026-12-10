@@ -377,6 +377,25 @@ class StorageProtocol(Protocol):
         """Return True if this storage view may omit discarded trials."""
 
 
+class JournalFileLockProtocol(Protocol):
+    """Protocol for the lock objects of [JournalFileStorage][rustuna.storages.JournalFileStorage].
+
+    The lock must provide exclusion between all the processes that write to the same journal
+    file. [JournalFileSymlinkLock][rustuna.storages.journal.JournalFileSymlinkLock] and
+    [JournalFileOpenLock][rustuna.storages.journal.JournalFileOpenLock] implement this protocol.
+    """
+
+    def acquire(self) -> bool:
+        """Acquire the lock, blocking until it is available.
+
+        Returns:
+            True if the lock is acquired.
+        """
+
+    def release(self) -> None:
+        """Release the lock."""
+
+
 class CachedStorageBackend(Protocol):
     """Protocol for Python backends used by Rustuna's ``CachedStorage``."""
 

@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustuna_core::{Error, ErrorKind, Result};
 use serde::Serialize;
@@ -14,6 +14,9 @@ use super::{JournalBackend, JournalLog};
 const LOCK_FILE_SUFFIX: &str = ".lock";
 const RENAME_FILE_SUFFIX: &str = ".rename";
 const LOG_OFFSET_CHECKPOINT_INTERVAL: usize = 4096;
+/// Default time an existing lock may stay unchanged before it is forcibly released.
+pub const DEFAULT_LOCK_GRACE_PERIOD: Duration = Duration::from_secs(30);
+const LOCK_WAIT_WARNING_INTERVAL: Duration = Duration::from_secs(10);
 
 fn fsync_file(file: &File) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
@@ -233,19 +236,30 @@ impl JournalBackend for JournalFileBackend {
 /// where symlink creation provides a more portable inter-process exclusion mechanism than
 /// exclusive file creation.
 #[cfg(unix)]
+#[derive(Clone, Debug)]
 pub struct JournalFileSymlinkLock {
     lock_target_file: PathBuf,
     lock_file: PathBuf,
+    grace_period: Option<Duration>,
 }
 
 #[cfg(unix)]
 impl JournalFileSymlinkLock {
-    /// Creates a symlink-based lock next to the journal file.
+    /// Creates a symlink-based lock next to the journal file with [`DEFAULT_LOCK_GRACE_PERIOD`].
     pub fn new(filepath: impl AsRef<Path>) -> Self {
+        Self::with_grace_period(filepath, Some(DEFAULT_LOCK_GRACE_PERIOD))
+    }
+
+    /// Creates a symlink-based lock next to the journal file.
+    ///
+    /// An existing lock that stays unchanged for `grace_period` is forcibly released, e.g. when
+    /// the process holding it was killed. `None` waits for it forever.
+    pub fn with_grace_period(filepath: impl AsRef<Path>, grace_period: Option<Duration>) -> Self {
         let filepath = filepath.as_ref().to_path_buf();
         JournalFileSymlinkLock {
             lock_target_file: filepath.clone(),
             lock_file: PathBuf::from(format!("{}{}", filepath.display(), LOCK_FILE_SUFFIX)),
+            grace_period,
         }
     }
 }
@@ -255,21 +269,60 @@ impl JournalFileLock for JournalFileSymlinkLock {
     /// Acquires the lock by creating a symlink in a blocking retry loop.
     fn acquire(&self) -> Result<()> {
         let mut sleep_secs = 0.001f64;
+        let mut last_update_time = Instant::now();
+        let mut last_warning_time = Instant::now();
+        let mut mtime: Option<SystemTime> = None;
         loop {
-            match std::os::unix::fs::symlink(&self.lock_target_file, &self.lock_file) {
+            let err = match std::os::unix::fs::symlink(&self.lock_target_file, &self.lock_file) {
                 Ok(_) => return Ok(()),
-                Err(err) => {
-                    if err.kind() == std::io::ErrorKind::AlreadyExists {
-                        thread::sleep(Duration::from_secs_f64(sleep_secs));
-                        sleep_secs = (sleep_secs * 2.0).min(1.0);
+                Err(err) => err,
+            };
+            if err.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(Error::with_reason(
+                    ErrorKind::StorageError,
+                    format!(
+                        "Failed to create the lock file {}: {err}",
+                        self.lock_file.display()
+                    ),
+                ));
+            }
+
+            if last_warning_time.elapsed() > LOCK_WAIT_WARNING_INTERVAL {
+                // TODO(c-bata): Replace eprintln! with warning once rustuna has a logging mechanism.
+                eprintln!(
+                    "Warning: It is taking longer than {} seconds to acquire the lock file: {} Retrying...",
+                    LOCK_WAIT_WARNING_INTERVAL.as_secs(),
+                    self.lock_file.display()
+                );
+                last_warning_time = Instant::now();
+            }
+
+            if let Some(grace_period) = self.grace_period {
+                let Ok(current_mtime) = fs::metadata(&self.lock_file).and_then(|m| m.modified())
+                else {
+                    continue;
+                };
+                if mtime != Some(current_mtime) {
+                    mtime = Some(current_mtime);
+                    last_update_time = Instant::now();
+                }
+
+                if last_update_time.elapsed() > grace_period {
+                    // TODO(c-bata): Replace eprintln! with warning once rustuna has a logging mechanism.
+                    eprintln!(
+                        "Warning: The existing lock file {} has not been released for an extended period. Forcibly releasing the lock file.",
+                        self.lock_file.display()
+                    );
+                    last_warning_time = Instant::now();
+                    if self.release().is_err() {
                         continue;
                     }
-                    return Err(Error::with_reason(
-                        ErrorKind::StorageError,
-                        "Failed to create a symlink filej",
-                    ));
+                    sleep_secs = 0.001;
                 }
             }
+
+            thread::sleep(Duration::from_secs_f64(sleep_secs));
+            sleep_secs = (sleep_secs * 2.0).min(1.0);
         }
     }
 
@@ -309,16 +362,28 @@ impl JournalFileLock for JournalFileSymlinkLock {
 /// This lock creates a dedicated lock file with exclusive open semantics and removes it when the
 /// lock is released. Similar to Optuna's open-based journal lock, this variant is suitable for
 /// environments where `O_EXCL` style file creation can be relied on for process synchronization.
+#[derive(Clone, Debug)]
 pub struct JournalFileOpenLock {
     lock_file: PathBuf,
+    grace_period: Option<Duration>,
 }
 
 impl JournalFileOpenLock {
-    /// Creates an open-file-based lock next to the journal file.
+    /// Creates an open-file-based lock next to the journal file with
+    /// [`DEFAULT_LOCK_GRACE_PERIOD`].
     pub fn new(filepath: impl AsRef<Path>) -> Self {
+        Self::with_grace_period(filepath, Some(DEFAULT_LOCK_GRACE_PERIOD))
+    }
+
+    /// Creates an open-file-based lock next to the journal file.
+    ///
+    /// An existing lock that stays unchanged for `grace_period` is forcibly released, e.g. when
+    /// the process holding it was killed. `None` waits for it forever.
+    pub fn with_grace_period(filepath: impl AsRef<Path>, grace_period: Option<Duration>) -> Self {
         let filepath = filepath.as_ref().to_path_buf();
         JournalFileOpenLock {
             lock_file: PathBuf::from(format!("{}{}", filepath.display(), LOCK_FILE_SUFFIX)),
+            grace_period,
         }
     }
 }
@@ -327,22 +392,64 @@ impl JournalFileLock for JournalFileOpenLock {
     /// Acquires the lock by creating the lock file in a blocking retry loop.
     fn acquire(&self) -> Result<()> {
         let mut sleep_secs = 0.001f64;
+        let mut last_update_time = Instant::now();
+        let mut last_warning_time = Instant::now();
+        let mut mtime: Option<SystemTime> = None;
         loop {
-            let res = OpenOptions::new()
+            let err = match OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(&self.lock_file);
-            match res {
+                .open(&self.lock_file)
+            {
                 Ok(_) => return Ok(()),
-                Err(err) => {
-                    if err.kind() == std::io::ErrorKind::AlreadyExists {
-                        thread::sleep(Duration::from_secs_f64(sleep_secs));
-                        sleep_secs = (sleep_secs * 2.0).min(1.0);
+                Err(err) => err,
+            };
+            if err.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(Error::with_reason(
+                    ErrorKind::StorageError,
+                    format!(
+                        "Failed to create the lock file {}: {err}",
+                        self.lock_file.display()
+                    ),
+                ));
+            }
+
+            if last_warning_time.elapsed() > LOCK_WAIT_WARNING_INTERVAL {
+                // TODO(c-bata): Replace eprintln! with warning once rustuna has a logging mechanism.
+                eprintln!(
+                    "Warning: It is taking longer than {} seconds to acquire the lock file: {} Retrying...",
+                    LOCK_WAIT_WARNING_INTERVAL.as_secs(),
+                    self.lock_file.display()
+                );
+                last_warning_time = Instant::now();
+            }
+
+            if let Some(grace_period) = self.grace_period {
+                let Ok(current_mtime) = fs::metadata(&self.lock_file).and_then(|m| m.modified())
+                else {
+                    continue;
+                };
+                if mtime != Some(current_mtime) {
+                    mtime = Some(current_mtime);
+                    last_update_time = Instant::now();
+                }
+
+                if last_update_time.elapsed() > grace_period {
+                    // TODO(c-bata): Replace eprintln! with warning once rustuna has a logging mechanism.
+                    eprintln!(
+                        "Warning: The existing lock file {} has not been released for an extended period. Forcibly releasing the lock file.",
+                        self.lock_file.display()
+                    );
+                    last_warning_time = Instant::now();
+                    if self.release().is_err() {
                         continue;
                     }
-                    return Err(Error::with_reason(ErrorKind::StorageError, err.to_string()));
+                    sleep_secs = 0.001;
                 }
             }
+
+            thread::sleep(Duration::from_secs_f64(sleep_secs));
+            sleep_secs = (sleep_secs * 2.0).min(1.0);
         }
     }
 

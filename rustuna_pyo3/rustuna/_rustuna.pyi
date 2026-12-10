@@ -13,6 +13,7 @@ from typing import Any, Literal, TypedDict, TypeVar, overload
 
 from ._protocols import (
     CachedStorageBackend,
+    JournalFileLockProtocol,
     SamplerProtocol,
     StorageProtocol,
     TrialQueueProtocol,
@@ -1004,17 +1005,59 @@ class InMemoryStorage:
     def discard_trials(self, trial_ids: list[int]) -> None: ...
     def may_omit_trials(self) -> bool: ...
 
+class JournalFileSymlinkLock:
+    """Lock for synchronizing processes by creating a symbolic link.
+
+    The symbolic link is created next to the journal file when the lock is acquired and removed
+    when it is released. This is the default lock of
+    [JournalFileStorage][rustuna.storages.JournalFileStorage] on Unix, and works on NFSv2 or
+    later. It is not available on Windows.
+
+    Args:
+        filepath: Path to the journal log file to protect.
+        grace_period: Seconds an existing lock file may stay unchanged before it is forcibly released, e.g. when the process holding it was killed. If None, wait for the lock forever.
+    """
+    def __init__(self, filepath: str, grace_period: int | None = 30) -> None: ...
+    def acquire(self) -> bool:
+        """Acquire the lock, blocking until it is available."""
+        ...
+    def release(self) -> None:
+        """Release the lock."""
+        ...
+
+class JournalFileOpenLock:
+    """Lock for synchronizing processes by creating a file exclusively (``O_EXCL``).
+
+    The lock file is created next to the journal file when the lock is acquired and removed when
+    it is released. This is the default lock of
+    [JournalFileStorage][rustuna.storages.JournalFileStorage] on Windows. On NFS, it requires
+    NFSv3 or later.
+
+    Args:
+        filepath: Path to the journal log file to protect.
+        grace_period: Seconds an existing lock file may stay unchanged before it is forcibly released, e.g. when the process holding it was killed. If None, wait for the lock forever.
+    """
+    def __init__(self, filepath: str, grace_period: int | None = 30) -> None: ...
+    def acquire(self) -> bool:
+        """Acquire the lock, blocking until it is available."""
+        ...
+    def release(self) -> None:
+        """Release the lock."""
+        ...
+
 class JournalFileStorage:
     """Create a Journal storage with its file backend.
 
     Args:
         file_path: Path to the journal log file.
+        lock_obj: Lock object for process exclusivity. Any object implementing [JournalFileLockProtocol][rustuna.storages.journal.JournalFileLockProtocol] can be passed. If None, a [JournalFileSymlinkLock][rustuna.storages.journal.JournalFileSymlinkLock] (a [JournalFileOpenLock][rustuna.storages.journal.JournalFileOpenLock] on Windows) with the default grace period is used.
         apply_discard: If True, apply discard operations when reading the storage. Journal logs are written regardless of this option.
     """
     def __init__(
         self,
         file_path: str,
         *,
+        lock_obj: JournalFileLockProtocol | None = None,
         apply_discard: bool = False,
     ) -> None: ...
     def create_new_study(

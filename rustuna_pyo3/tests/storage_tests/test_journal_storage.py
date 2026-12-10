@@ -3,6 +3,9 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from unittest import mock
 
 import optuna
 import pytest
@@ -10,6 +13,11 @@ from optuna.storages import JournalStorage
 from optuna.storages.journal import JournalFileBackend
 
 import rustuna
+from rustuna.storages.journal import (
+    JournalFileLockProtocol,
+    JournalFileOpenLock,
+    JournalFileSymlinkLock,
+)
 
 
 def test_journal_file_storage_can_be_used_by_native_sampler() -> None:
@@ -221,3 +229,274 @@ def test_optuna_journal_user_attrs_are_readable() -> None:
         assert rustuna_study.user_attrs == {"tags": ["a", "b"], "name": "foo"}
         assert trials[0].user_attrs == {"count": 3, "label": "foo"}
         assert trials[1].user_attrs == {"stats": {"n_calls": 5}}
+
+
+def _create_stale_lock(
+    lock_class: type[JournalFileSymlinkLock] | type[JournalFileOpenLock], file_path: str
+) -> None:
+    if lock_class is JournalFileSymlinkLock:
+        os.symlink(file_path, f"{file_path}.lock")
+    else:
+        open(f"{file_path}.lock", "w").close()
+
+
+@pytest.mark.parametrize("lock_class", [JournalFileSymlinkLock, JournalFileOpenLock])
+def test_journal_file_storage_releases_a_stale_lock(
+    lock_class: type[JournalFileSymlinkLock] | type[JournalFileOpenLock],
+) -> None:
+    with tempfile.TemporaryDirectory() as workdir:
+        file_path = f"{workdir}/test.journal"
+        with pytest.warns(UserWarning, match="grace_period"):
+            lock_obj = lock_class(file_path, grace_period=1)
+        storage = rustuna.storages.JournalFileStorage(file_path, lock_obj=lock_obj)
+        _create_stale_lock(lock_class, file_path)
+
+        rustuna.create_study(study_name="test", storage=storage)
+
+        assert not os.path.lexists(f"{file_path}.lock")
+
+
+@pytest.mark.parametrize("lock_class", [JournalFileSymlinkLock, JournalFileOpenLock])
+def test_journal_file_lock_acquire_and_release(
+    lock_class: type[JournalFileSymlinkLock] | type[JournalFileOpenLock],
+) -> None:
+    with tempfile.TemporaryDirectory() as workdir:
+        file_path = f"{workdir}/test.journal"
+        lock_obj = lock_class(file_path)
+
+        assert lock_obj.acquire()
+        assert os.path.lexists(f"{file_path}.lock")
+        lock_obj.release()
+        assert not os.path.lexists(f"{file_path}.lock")
+
+
+@pytest.mark.parametrize("lock_class", [JournalFileSymlinkLock, JournalFileOpenLock])
+@pytest.mark.parametrize("grace_period", [0, -1])
+def test_journal_file_lock_rejects_invalid_grace_period(
+    lock_class: type[JournalFileSymlinkLock] | type[JournalFileOpenLock],
+    grace_period: int,
+) -> None:
+    with pytest.raises(ValueError, match="grace_period"):
+        lock_class("test.journal", grace_period=grace_period)
+
+
+def test_journal_file_storage_accepts_a_user_defined_lock() -> None:
+    class CountingLock:
+        def __init__(self) -> None:
+            self.n_acquired = 0
+            self.n_released = 0
+
+        def acquire(self) -> bool:
+            self.n_acquired += 1
+            return True
+
+        def release(self) -> None:
+            self.n_released += 1
+
+    with tempfile.TemporaryDirectory() as workdir:
+        file_path = f"{workdir}/test.journal"
+        lock_obj = CountingLock()
+        storage = rustuna.storages.JournalFileStorage(file_path, lock_obj=lock_obj)
+
+        study = rustuna.create_study(study_name="test", storage=storage)
+        study.optimize(lambda trial: trial.suggest_float("x", 0, 1), n_trials=3)
+
+        assert lock_obj.n_acquired > 0
+        assert lock_obj.n_acquired == lock_obj.n_released
+        assert not os.path.lexists(f"{file_path}.lock")
+
+
+def test_journal_file_storage_reports_an_error_of_a_user_defined_lock() -> None:
+    class BrokenLock:
+        def acquire(self) -> bool:
+            raise OSError("cannot lock")
+
+        def release(self) -> None:
+            pass
+
+    with tempfile.TemporaryDirectory() as workdir:
+        storage = rustuna.storages.JournalFileStorage(
+            f"{workdir}/test.journal", lock_obj=BrokenLock()
+        )
+        with pytest.raises(Exception, match="cannot lock"):
+            rustuna.create_study(study_name="test", storage=storage)
+
+
+# The tests below are ported from Optuna's tests/storages_tests/journal_tests/test_journal.py.
+# Rustuna does not expose `append_logs` to Python, so each record is a trial creation, which
+# appends one log to the journal file.
+LOCK_TYPE_WITH_GRACE_PERIOD = [
+    ("open_lock", 30),
+    ("open_lock", None),
+    ("symlink_lock", 30),
+    ("symlink_lock", None),
+    # Optuna's lock objects satisfy JournalFileLockProtocol, so they can be used as they are.
+    ("optuna_open_lock", 30),
+    ("optuna_open_lock", None),
+    ("optuna_symlink_lock", 30),
+    ("optuna_symlink_lock", None),
+]
+
+
+def _create_lock(
+    lock_type: str, file_path: str, grace_period: int | None
+) -> JournalFileLockProtocol:
+    if lock_type == "open_lock":
+        return JournalFileOpenLock(file_path, grace_period)
+    elif lock_type == "symlink_lock":
+        return JournalFileSymlinkLock(file_path, grace_period)
+    elif lock_type == "optuna_open_lock":
+        return optuna.storages.journal.JournalFileOpenLock(file_path, grace_period)
+    elif lock_type == "optuna_symlink_lock":
+        return optuna.storages.journal.JournalFileSymlinkLock(file_path, grace_period)
+    else:
+        raise RuntimeError(f"Unknown lock type: {lock_type}")
+
+
+def _create_new_trial(
+    file_path: str, lock_type: str, grace_period: int | None, study_id: int
+) -> int:
+    # A storage is created for each record so that only the file lock provides exclusion.
+    lock_obj = _create_lock(lock_type, file_path, grace_period)
+    storage = rustuna.storages.JournalFileStorage(file_path, lock_obj=lock_obj)
+    return storage.create_new_trial(study_id).number
+
+
+def _assert_trials_are_appended(
+    file_path: str, study_id: int, numbers: list[int]
+) -> None:
+    num_records = len(numbers)
+    assert sorted(numbers) == list(range(num_records))
+    storage = rustuna.storages.JournalFileStorage(file_path)
+    assert storage.get_n_trials(study_id) == num_records
+    with open(file_path) as f:
+        # One log for the study creation and one for each trial.
+        assert len([json.loads(line) for line in f]) == num_records + 1
+    assert not os.path.lexists(f"{file_path}.lock")
+
+
+@pytest.mark.parametrize("lock_type,grace_period", LOCK_TYPE_WITH_GRACE_PERIOD)
+def test_concurrent_append_logs_for_multi_processes(
+    lock_type: str, grace_period: int | None
+) -> None:
+    num_executors = 10
+    num_records = 200
+
+    with tempfile.TemporaryDirectory() as workdir:
+        file_path = f"{workdir}/test.journal"
+        lock_obj = _create_lock(lock_type, file_path, grace_period)
+        storage = rustuna.storages.JournalFileStorage(file_path, lock_obj=lock_obj)
+        study_id = storage.create_new_study(
+            "test", [rustuna.study.StudyDirection.MINIMIZE]
+        ).id
+
+        with ProcessPoolExecutor(num_executors) as pool:
+            numbers = list(
+                pool.map(
+                    _create_new_trial,
+                    [file_path] * num_records,
+                    [lock_type] * num_records,
+                    [grace_period] * num_records,
+                    [study_id] * num_records,
+                    timeout=20,
+                )
+            )
+
+        _assert_trials_are_appended(file_path, study_id, numbers)
+
+
+@pytest.mark.parametrize("lock_type,grace_period", LOCK_TYPE_WITH_GRACE_PERIOD)
+def test_concurrent_append_logs_for_multi_threads(
+    lock_type: str, grace_period: int | None
+) -> None:
+    num_executors = 10
+    num_records = 200
+
+    with tempfile.TemporaryDirectory() as workdir:
+        file_path = f"{workdir}/test.journal"
+        lock_obj = _create_lock(lock_type, file_path, grace_period)
+        storage = rustuna.storages.JournalFileStorage(file_path, lock_obj=lock_obj)
+        study_id = storage.create_new_study(
+            "test", [rustuna.study.StudyDirection.MINIMIZE]
+        ).id
+
+        with ThreadPoolExecutor(num_executors) as pool:
+            numbers = list(
+                pool.map(
+                    _create_new_trial,
+                    [file_path] * num_records,
+                    [lock_type] * num_records,
+                    [grace_period] * num_records,
+                    [study_id] * num_records,
+                    timeout=20,
+                )
+            )
+
+        _assert_trials_are_appended(file_path, study_id, numbers)
+
+
+def test_concurrent_append_logs_for_multi_threads_with_a_user_defined_lock() -> None:
+    class ThreadLock:
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+
+        def acquire(self) -> bool:
+            return self._lock.acquire()
+
+        def release(self) -> None:
+            self._lock.release()
+
+    num_executors = 10
+    num_records = 200
+
+    def create_new_trial(study_id: int) -> int:
+        storage = rustuna.storages.JournalFileStorage(file_path, lock_obj=lock_obj)
+        return storage.create_new_trial(study_id).number
+
+    with tempfile.TemporaryDirectory() as workdir:
+        file_path = f"{workdir}/test.journal"
+        lock_obj = ThreadLock()
+        storage = rustuna.storages.JournalFileStorage(file_path, lock_obj=lock_obj)
+        study_id = storage.create_new_study(
+            "test", [rustuna.study.StudyDirection.MINIMIZE]
+        ).id
+
+        with ThreadPoolExecutor(num_executors) as pool:
+            numbers = list(
+                pool.map(create_new_trial, [study_id] * num_records, timeout=20)
+            )
+
+        _assert_trials_are_appended(file_path, study_id, numbers)
+
+
+@pytest.mark.parametrize(
+    "lock_class",
+    [
+        optuna.storages.journal.JournalFileSymlinkLock,
+        optuna.storages.journal.JournalFileOpenLock,
+    ],
+)
+def test_journal_file_storage_accepts_optuna_lock(
+    lock_class: type[optuna.storages.journal.JournalFileSymlinkLock]
+    | type[optuna.storages.journal.JournalFileOpenLock],
+) -> None:
+    with tempfile.TemporaryDirectory() as workdir:
+        file_path = f"{workdir}/test.journal"
+        lock_obj = lock_class(file_path)
+        storage = rustuna.storages.JournalFileStorage(file_path, lock_obj=lock_obj)
+
+        with mock.patch.object(lock_obj, "acquire", wraps=lock_obj.acquire) as acquire:
+            study = rustuna.create_study(study_name="test", storage=storage)
+            study.optimize(lambda trial: trial.suggest_float("x", 0, 1), n_trials=3)
+        assert acquire.call_count > 0
+        assert not os.path.lexists(f"{file_path}.lock")
+
+        # The same lock object can be shared with Optuna's journal storage.
+        optuna_storage = JournalStorage(
+            JournalFileBackend(file_path, lock_obj=lock_obj)
+        )
+        optuna_study = optuna.load_study(study_name="test", storage=optuna_storage)
+        optuna_study.optimize(lambda trial: trial.suggest_float("x", 0, 1), n_trials=2)
+
+        assert len(study.get_trials()) == 5
+        assert not os.path.lexists(f"{file_path}.lock")

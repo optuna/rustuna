@@ -7,6 +7,7 @@ from rustuna._rustuna import (
     JournalFileStorage,
     SQLite3Storage,
 )
+from rustuna.storages import journal
 
 __all__ = [
     "CachedStorage",
@@ -15,4 +16,5 @@ __all__ = [
     "JournalFileStorage",
     "SQLite3Storage",
     "StorageProtocol",
+    "journal",
 ]
