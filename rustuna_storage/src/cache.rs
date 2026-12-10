@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use rustuna_core::attr::{
     category_labels_to_attrs, get_category_labels, AttrFormat, AttrKey, Attrs, CategoryLabel,
@@ -128,7 +129,7 @@ pub trait CachedStorageBackend: Send + Sync {
 /// references to callers.
 pub struct CachedStorage {
     studies: Vec<PersistedStudy>,
-    trials: HashMap<u32, Vec<Option<PersistedTrial>>>,
+    trials: HashMap<u32, Vec<Option<Arc<PersistedTrial>>>>,
     trial_id_to_study_number: HashMap<u32, (u32, u32)>,
     study_caches: HashMap<u32, StudyCache>,
     unfinished_trials: HashMap<u32, Vec<u32>>,
@@ -215,7 +216,7 @@ impl CachedStorage {
             self.trial_id_to_study_number
                 .insert(trial.id, (study_id, trial.number));
             let trial_number = trial.number as usize;
-            trials[trial_number] = Some(trial);
+            trials[trial_number] = Some(Arc::new(trial));
         }
         // Clearing a slot the backend re-reports is a no-op, so this stays idempotent.
         for number in discarded {
@@ -336,7 +337,7 @@ impl rustuna_core::storage::Storage for CachedStorage {
         Ok(())
     }
 
-    fn create_new_trial(&mut self, study_id: u32) -> Result<&PersistedTrial> {
+    fn create_new_trial(&mut self, study_id: u32) -> Result<&Arc<PersistedTrial>> {
         let trial = self.backend.create_new_trial(study_id)?;
         let number = trial.number;
         self.trial_id_to_study_number
@@ -352,7 +353,7 @@ impl rustuna_core::storage::Storage for CachedStorage {
         if trials.len() <= trial_index {
             trials.resize(trial_index + 1, None);
         }
-        trials[trial_index] = Some(trial);
+        trials[trial_index] = Some(Arc::new(trial));
         let trial_ref = trials
             .get(trial_index)
             .and_then(|trial| trial.as_ref())
@@ -371,7 +372,7 @@ impl rustuna_core::storage::Storage for CachedStorage {
         &mut self,
         study_id: u32,
         template: &PersistedTrial,
-    ) -> Result<&PersistedTrial> {
+    ) -> Result<&Arc<PersistedTrial>> {
         let trial = self
             .backend
             .create_new_trial_from_template(study_id, template)?;
@@ -389,7 +390,7 @@ impl rustuna_core::storage::Storage for CachedStorage {
         if trials.len() <= trial_index {
             trials.resize(trial_index + 1, None);
         }
-        trials[trial_index] = Some(trial);
+        trials[trial_index] = Some(Arc::new(trial));
         let trial_ref = trials
             .get(trial_index)
             .and_then(|trial| trial.as_ref())
@@ -466,6 +467,8 @@ impl rustuna_core::storage::Storage for CachedStorage {
             .get_mut(trial_number as usize)
             .and_then(|trial| trial.as_mut())
             .ok_or_else(|| Error::new(ErrorKind::TrialDiscarded))?;
+        // Copy-on-write: trials already handed out keep their snapshot.
+        let trial = Arc::make_mut(trial);
         trial
             .distributions
             .insert(name.to_string(), distribution.clone());
@@ -507,6 +510,8 @@ impl rustuna_core::storage::Storage for CachedStorage {
             .get_mut(trial_number as usize)
             .and_then(|trial| trial.as_mut())
             .ok_or_else(|| Error::new(ErrorKind::TrialDiscarded))?;
+        // Copy-on-write: trials already handed out keep their snapshot.
+        let trial = Arc::make_mut(trial);
         trial.state_values = state_values;
 
         self.study_caches
@@ -545,6 +550,8 @@ impl rustuna_core::storage::Storage for CachedStorage {
             .get_mut(trial_number as usize)
             .and_then(|trial| trial.as_mut())
             .ok_or_else(|| Error::new(ErrorKind::TrialDiscarded))?;
+        // Copy-on-write: trials already handed out keep their snapshot.
+        let trial = Arc::make_mut(trial);
         trial.intermediate_values.extend(intermediate_values);
         Ok(())
     }
@@ -568,7 +575,7 @@ impl rustuna_core::storage::Storage for CachedStorage {
             .ok_or_else(|| Error::new(ErrorKind::StudyNotFound))
     }
 
-    fn get_trials(&mut self, study_id: u32) -> Result<&Vec<Option<PersistedTrial>>> {
+    fn get_trials(&mut self, study_id: u32) -> Result<&Vec<Option<Arc<PersistedTrial>>>> {
         self.refresh_trials(study_id)?;
         let trials = self
             .trials
@@ -581,7 +588,7 @@ impl rustuna_core::storage::Storage for CachedStorage {
         Ok(trials)
     }
 
-    fn get_trial(&mut self, trial_id: u32) -> Result<&PersistedTrial> {
+    fn get_trial(&mut self, trial_id: u32) -> Result<&Arc<PersistedTrial>> {
         let (study_id, trial_number) = self.resolve_trial_location(trial_id)?;
         if !self.is_trial_finished_in_cache(study_id, trial_number) {
             self.refresh_trials(study_id)?;
@@ -593,7 +600,7 @@ impl rustuna_core::storage::Storage for CachedStorage {
         self.backend.get_study_attr(study_id, key)
     }
 
-    fn get_cached_trial(&self, trial_id: u32) -> Result<&PersistedTrial> {
+    fn get_cached_trial(&self, trial_id: u32) -> Result<&Arc<PersistedTrial>> {
         let (study_id, trial_number) = self
             .trial_id_to_study_number
             .get(&trial_id)
@@ -724,6 +731,8 @@ impl rustuna_core::storage::Storage for CachedStorage {
             .get_mut(trial_number as usize)
             .and_then(|trial| trial.as_mut())
             .ok_or_else(|| Error::new(ErrorKind::TrialDiscarded))?;
+        // Copy-on-write: trials already handed out keep their snapshot.
+        let trial = Arc::make_mut(trial);
         for (k, v) in attrs {
             trial.attrs.insert(k, v);
         }
@@ -845,7 +854,7 @@ mod tests {
         }
 
         fn create_new_trial(&mut self, study_id: u32) -> Result<PersistedTrial> {
-            let trial = self.inner.create_new_trial(study_id)?.clone();
+            let trial = PersistedTrial::clone(self.inner.create_new_trial(study_id)?);
             Ok(trial)
         }
 
@@ -854,10 +863,10 @@ mod tests {
             study_id: u32,
             template: &PersistedTrial,
         ) -> Result<PersistedTrial> {
-            let trial = self
-                .inner
-                .create_new_trial_from_template(study_id, template)?
-                .clone();
+            let trial = PersistedTrial::clone(
+                self.inner
+                    .create_new_trial_from_template(study_id, template)?,
+            );
             Ok(trial)
         }
 
@@ -912,7 +921,7 @@ mod tests {
                 if included_numbers.contains(&t.number)
                     || (t.number as i32) > trial_number_greater_than
                 {
-                    trials.push(t);
+                    trials.push(PersistedTrial::clone(&t));
                 }
             }
             Ok(trials)
@@ -923,7 +932,7 @@ mod tests {
         }
 
         fn get_trial(&mut self, trial_id: u32) -> Result<PersistedTrial> {
-            Ok(self.inner.get_trial(trial_id)?.clone())
+            Ok(PersistedTrial::clone(self.inner.get_trial(trial_id)?))
         }
 
         fn get_study_attr(&mut self, study_id: u32, key: AttrKey) -> Result<String> {
@@ -1337,6 +1346,39 @@ mod tests {
         let backend_trials = storage.backend.get_trials_diff(study_id, &[], -1)?;
         assert_eq!(backend_trials.len(), 1);
         assert_eq!(backend_trials[0].id, trial1_id);
+        Ok(())
+    }
+
+    #[test]
+    fn discarded_trial_is_kept_alive_only_by_its_holders() -> Result<()> {
+        let mut storage = CachedStorage::new(Box::new(DummyBackend::new_with_option(true)));
+        let study_id = storage
+            .create_new_study("study", vec![Direction::Minimize])?
+            .id;
+        let trial_id = storage.create_new_trial(study_id)?.id;
+        let key = AttrKey::User("foo".into());
+        storage.set_trial_attrs(
+            trial_id,
+            Attrs::from([(key.clone(), "bar".to_string())]),
+            false,
+        )?;
+        storage.set_trial_state_values(trial_id, TrialStateValues::Complete(vec![1.0]))?;
+
+        // Handing a trial out shares it with the storage instead of copying it.
+        let held = Arc::clone(storage.get_trials(study_id)?[0].as_ref().unwrap());
+        let weak = Arc::downgrade(&held);
+        assert_eq!(Arc::strong_count(&held), 2);
+
+        storage.discard_trials(&[trial_id])?;
+        assert!(storage.get_trials(study_id)?[0].is_none());
+
+        // The storage dropped its reference, yet the holder can still read the trial.
+        assert_eq!(Arc::strong_count(&held), 1);
+        assert_eq!(held.attrs.get(&key).map(String::as_str), Some("bar"));
+
+        // Releasing the last holder frees the trial.
+        drop(held);
+        assert!(weak.upgrade().is_none());
         Ok(())
     }
 

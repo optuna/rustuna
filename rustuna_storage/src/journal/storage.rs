@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -227,7 +228,7 @@ impl Storage for JournalStorage {
         Ok(())
     }
 
-    fn create_new_trial(&mut self, study_id: u32) -> Result<&PersistedTrial> {
+    fn create_new_trial(&mut self, study_id: u32) -> Result<&Arc<PersistedTrial>> {
         let mut fields = HashMap::new();
         fields.insert("study_id".to_string(), to_raw(&study_id)?);
         fields.insert("datetime_start".to_string(), to_raw(&now_aware_utc())?);
@@ -284,7 +285,7 @@ impl Storage for JournalStorage {
         &mut self,
         study_id: u32,
         template: &PersistedTrial,
-    ) -> Result<&PersistedTrial> {
+    ) -> Result<&Arc<PersistedTrial>> {
         let (state_code, values_raw) = match &template.state_values {
             TrialStateValues::Running => (0, None),
             TrialStateValues::Complete(values) => {
@@ -558,7 +559,7 @@ impl Storage for JournalStorage {
         })
     }
 
-    fn get_trials(&mut self, study_id: u32) -> Result<&Vec<Option<PersistedTrial>>> {
+    fn get_trials(&mut self, study_id: u32) -> Result<&Vec<Option<Arc<PersistedTrial>>>> {
         self.sync_with_backend()?;
         self.replay.trials_by_study.get(&study_id).ok_or_else(|| {
             Error::with_reason(
@@ -568,7 +569,7 @@ impl Storage for JournalStorage {
         })
     }
 
-    fn get_trial(&mut self, trial_id: u32) -> Result<&PersistedTrial> {
+    fn get_trial(&mut self, trial_id: u32) -> Result<&Arc<PersistedTrial>> {
         self.sync_with_backend()?;
         self.get_cached_trial(trial_id)
     }
@@ -582,7 +583,7 @@ impl Storage for JournalStorage {
             .ok_or(Error::new(ErrorKind::AttrNotFound))
     }
 
-    fn get_cached_trial(&self, trial_id: u32) -> Result<&PersistedTrial> {
+    fn get_cached_trial(&self, trial_id: u32) -> Result<&Arc<PersistedTrial>> {
         let (study_id, trial_number) = self
             .replay
             .trial_id_to_study_number
@@ -860,7 +861,7 @@ struct JournalReplayState {
     log_number_read: usize,
     worker_id_prefix: String,
     studies: HashMap<u32, PersistedStudy>,
-    trials_by_study: HashMap<u32, Vec<Option<PersistedTrial>>>,
+    trials_by_study: HashMap<u32, Vec<Option<Arc<PersistedTrial>>>>,
     trial_id_to_study_number: HashMap<u32, (u32, u32)>,
     trial_id_to_study_id: HashMap<u32, u32>,
     study_id_to_trial_ids: HashMap<u32, Vec<u32>>,
@@ -1246,7 +1247,7 @@ impl JournalReplayState {
         self.trials_by_study
             .entry(study_id)
             .or_default()
-            .push(Some(trial));
+            .push(Some(Arc::new(trial)));
         self.study_id_to_trial_ids
             .entry(study_id)
             .or_default()
@@ -1327,6 +1328,8 @@ impl JournalReplayState {
                 format!("Trial discarded during set param: trial_number={trial_number}"),
             )
         })?;
+        // Copy-on-write: trials already handed out keep their snapshot.
+        let trial = Arc::make_mut(trial);
         trial
             .internal_params
             .insert(param_name.clone(), param_value);
@@ -1390,6 +1393,8 @@ impl JournalReplayState {
                 format!("Trial discarded during set state: trial_number={trial_number}"),
             )
         })?;
+        // Copy-on-write: trials already handed out keep their snapshot.
+        let trial = Arc::make_mut(trial);
 
         let state = match state_code {
             0 => TrialStateValues::Running,
@@ -1471,6 +1476,8 @@ impl JournalReplayState {
                 ),
             )
         })?;
+        // Copy-on-write: trials already handed out keep their snapshot.
+        let trial = Arc::make_mut(trial);
         trial.intermediate_values.insert(step, value);
         Ok(())
     }
@@ -1513,6 +1520,8 @@ impl JournalReplayState {
                 format!("Trial discarded during set user attr: trial_number={trial_number}"),
             )
         })?;
+        // Copy-on-write: trials already handed out keep their snapshot.
+        let trial = Arc::make_mut(trial);
         for (key, value) in attrs {
             trial.attrs.insert(AttrKey::User(key.into()), value);
         }
@@ -1567,7 +1576,10 @@ impl JournalReplayState {
                 }
                 return Ok(());
             }
-            trial.attrs.insert(AttrKey::System(key.into()), value);
+            // Copy-on-write: trials already handed out keep their snapshot.
+            Arc::make_mut(trial)
+                .attrs
+                .insert(AttrKey::System(key.into()), value);
         }
         Ok(())
     }
@@ -1673,7 +1685,7 @@ impl JournalReplayState {
         self.trials_by_study
             .get(&study_id)
             .and_then(|trials| trials.get(trial_number as usize))
-            .and_then(|trial| trial.as_ref())
+            .and_then(|trial| trial.as_deref())
             .ok_or_else(|| {
                 Error::with_reason(
                     ErrorKind::TrialDiscarded,
@@ -2560,6 +2572,48 @@ mod tests {
         let mut storage2 = JournalStorage::new(Box::new(backend))?;
         let trials = storage2.get_trials(study_id)?;
         assert_eq!(trials.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn discarded_trial_is_kept_alive_only_by_its_holders() -> Result<()> {
+        let backend = InMemoryJournalBackend {
+            logs: Arc::new(Mutex::new(Vec::new())),
+        };
+        let mut storage = JournalStorage::new_with_options(
+            Box::new(backend),
+            JournalStorageOptions {
+                apply_discard: true,
+                ..Default::default()
+            },
+        )?;
+        let study_id = storage
+            .create_new_study("study", vec![Direction::Minimize])?
+            .id;
+        let trial_id = storage.create_new_trial(study_id)?.id;
+        let key = AttrKey::User("foo".into());
+        storage.set_trial_attrs(
+            trial_id,
+            Attrs::from([(key.clone(), "bar".to_string())]),
+            false,
+        )?;
+        storage.set_trial_state_values(trial_id, TrialStateValues::Complete(vec![1.0]))?;
+
+        // Handing a trial out shares it with the storage instead of copying it.
+        let held = Arc::clone(storage.get_trials(study_id)?[0].as_ref().unwrap());
+        let weak = Arc::downgrade(&held);
+        assert_eq!(Arc::strong_count(&held), 2);
+
+        storage.discard_trials(&[trial_id])?;
+        assert!(storage.get_trials(study_id)?[0].is_none());
+
+        // The storage dropped its reference, yet the holder can still read the trial.
+        assert_eq!(Arc::strong_count(&held), 1);
+        assert_eq!(held.attrs.get(&key).map(String::as_str), Some("bar"));
+
+        // Releasing the last holder frees the trial.
+        drop(held);
+        assert!(weak.upgrade().is_none());
         Ok(())
     }
 

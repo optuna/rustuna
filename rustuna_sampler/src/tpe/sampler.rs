@@ -137,7 +137,7 @@ impl StudyObservations {
         }
     }
 
-    fn update(&mut self, trials: &[Option<PersistedTrial>]) -> Result<()> {
+    fn update(&mut self, trials: &[Option<Arc<PersistedTrial>>]) -> Result<()> {
         for old in self.seen.iter().skip(trials.len()).flatten() {
             Arc::make_mut(&mut self.observations).remove(old.1);
         }

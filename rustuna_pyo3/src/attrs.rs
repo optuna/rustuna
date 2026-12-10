@@ -1,15 +1,13 @@
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use pyo3::class::basic::CompareOp;
-use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyTypeError};
+use pyo3::exceptions::{PyKeyError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyIterator, PyList};
 use rustuna_core::attr::{AttrKey, Attrs, CategoryLabel};
-use rustuna_core::storage::Storage;
-
-use crate::exception::err_to_exceptions;
+use rustuna_core::trial::PersistedTrial;
 
 static JSON_DUMPS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static JSON_LOADS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
@@ -142,64 +140,28 @@ impl AttrKind {
     }
 }
 
-enum AttrsDictViewSource {
-    Owned(Attrs),
-    StorageBacked {
-        storage: Arc<RwLock<dyn Storage>>,
-        trial_id: u32,
-    },
-}
-
 /// Read-only mapping of the user or system attributes of a trial.
 ///
-/// Values are decoded with [`decode_attr_value`].
+/// The view shares the trial snapshot it was created from, so it stays readable even after the
+/// trial is discarded from the storage. Values are decoded with [`decode_attr_value`].
 #[pyclass(name = "AttrsDictView")]
 pub struct AttrsDictView {
-    source: AttrsDictViewSource,
+    trial: Arc<PersistedTrial>,
     kind: AttrKind,
 }
 
 impl AttrsDictView {
-    pub fn from_trial(trial: &rustuna_core::trial::PersistedTrial, kind: AttrKind) -> Self {
-        let mut attrs = Attrs::new();
-        for (key, value) in &trial.attrs {
-            if kind.matches(key) {
-                attrs.insert(key.clone(), value.clone());
-            }
-        }
-        AttrsDictView {
-            source: AttrsDictViewSource::Owned(attrs),
-            kind,
-        }
-    }
-
-    pub fn from_storage(storage: Arc<RwLock<dyn Storage>>, trial_id: u32, kind: AttrKind) -> Self {
-        AttrsDictView {
-            source: AttrsDictViewSource::StorageBacked { storage, trial_id },
-            kind,
-        }
+    pub fn from_trial(trial: Arc<PersistedTrial>, kind: AttrKind) -> Self {
+        AttrsDictView { trial, kind }
     }
 
     fn decode(&self, py: Python<'_>, text: &str) -> PyResult<Py<PyAny>> {
         decode_attr_value(py, text)
     }
 
+    // The trial holds both kinds of attributes: callers must filter by `self.kind`.
     fn with_attrs<R>(&self, f: impl FnOnce(&Attrs) -> PyResult<R>) -> PyResult<R> {
-        match &self.source {
-            AttrsDictViewSource::Owned(attrs) => f(attrs),
-            AttrsDictViewSource::StorageBacked { storage, trial_id } => {
-                let guard = storage.read().map_err(|e| {
-                    PyRuntimeError::new_err(format!(
-                        "Failed to acquire the storage guard: {:?}",
-                        e.to_string()
-                    ))
-                })?;
-                let trial = guard
-                    .get_cached_trial(*trial_id)
-                    .map_err(err_to_exceptions)?;
-                f(&trial.attrs)
-            }
-        }
+        f(&self.trial.attrs)
     }
 
     pub(crate) fn get_value(&self, key: &str) -> PyResult<Option<String>> {

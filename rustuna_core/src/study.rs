@@ -153,7 +153,7 @@ impl Study {
             // If any storage operation fails, enqueue the trial_id back to the queue.
             let result = (|| {
                 let mut guard = self.storage.write().expect("storage lock poisoned");
-                let trial = guard.get_trial(trial_id)?.clone();
+                let trial = PersistedTrial::clone(guard.get_trial(trial_id)?);
                 guard.set_trial_state_values(trial_id, TrialStateValues::Running)?;
                 Ok(trial)
             })();
@@ -174,7 +174,7 @@ impl Study {
             }
         } else {
             let mut guard = self.storage.write().expect("storage lock poisoned");
-            guard.create_new_trial(self.id)?.clone()
+            PersistedTrial::clone(guard.create_new_trial(self.id)?)
         };
 
         let ctx = SamplerContext {
@@ -310,7 +310,11 @@ impl Study {
             )
         })?;
         let trials = guard.get_trials(self.id)?;
-        Ok(trials.iter().flatten().cloned().collect())
+        Ok(trials
+            .iter()
+            .flatten()
+            .map(|trial| PersistedTrial::clone(trial))
+            .collect())
     }
 
     /// Returns a user attribute stored on the study.
@@ -504,6 +508,7 @@ pub fn get_pareto_front(study: &Study) -> Result<Vec<u32>> {
         .iter()
         .flatten()
         .filter(|t| matches!(t.state_values, TrialStateValues::Complete(ref _v)))
+        .map(|t| t.as_ref())
         .collect::<Vec<_>>();
 
     validate_trials(&trials, &study.directions)?;

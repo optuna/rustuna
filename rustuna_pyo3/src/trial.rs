@@ -410,24 +410,20 @@ impl PyTrial {
     }
 }
 
-enum PyPersistedTrialSource {
-    Owned(Box<PersistedTrial>),
-    StorageBacked {
-        storage: Arc<RwLock<dyn Storage>>,
-        trial_id: u32,
-        // Eagerly cached lightweight fields
-        study_id: u32,
-        number: u32,
-        state: PyTrialState,
-    },
-}
-
 type TrialParams = Vec<(String, f64, Distribution)>;
 
+/// A snapshot of a persisted trial.
+///
+/// Trials read from a storage share the storage's own `Arc<PersistedTrial>`, so creating one
+/// costs a reference count increment rather than a copy. The storage updates trials
+/// copy-on-write and drops its reference on `discard_trials`, which means that a trial handed
+/// out to Python stays readable, and keeps its data alive, until the Python object is released.
 #[pyclass(name = "PersistedTrial")]
 #[pyo3(module = "rustuna")]
 pub struct PyPersistedTrial {
-    source: PyPersistedTrialSource,
+    trial: Arc<PersistedTrial>,
+    // Used to resolve category labels lazily when `study_attrs` is not given.
+    storage: Option<Arc<RwLock<dyn Storage>>>,
     study_attrs: Option<Arc<Attrs>>,
 }
 impl PyPersistedTrial {
@@ -438,53 +434,39 @@ impl PyPersistedTrial {
     /// - Retrieving a single trial where study_attrs are already available
     pub fn new(trial: PersistedTrial, study_attrs: Attrs) -> Self {
         PyPersistedTrial {
-            source: PyPersistedTrialSource::Owned(Box::new(trial)),
+            trial: Arc::new(trial),
+            storage: None,
             study_attrs: Some(Arc::new(study_attrs)),
         }
     }
-    /// Create a lightweight PyPersistedTrial that caches frequently accessed fields
-    /// but defers heavy fields (user_attrs, system_attrs) to storage lookup.
-    ///
-    /// Use this constructor when:
-    /// - Retrieving multiple trials (e.g., `get_trials`, `best_trials`)
-    /// - The caller has already fetched study_attrs and can share them via Arc
-    ///
-    /// This avoids cloning study_attrs for each trial and defers expensive
-    /// attribute lookups until actually needed.
-    pub fn from_storage(storage: Arc<RwLock<dyn Storage>>, trial: &PersistedTrial) -> Self {
-        let state = trial_state_from_ref(&trial.state_values);
+    /// Create a PyPersistedTrial that shares `trial` and owns `study_attrs`.
+    pub fn new_shared(trial: Arc<PersistedTrial>, study_attrs: Attrs) -> Self {
         PyPersistedTrial {
-            source: PyPersistedTrialSource::StorageBacked {
-                storage,
-                trial_id: trial.id,
-                study_id: trial.study_id,
-                number: trial.number,
-                state,
-            },
+            trial,
+            storage: None,
+            study_attrs: Some(Arc::new(study_attrs)),
+        }
+    }
+    /// Create a PyPersistedTrial that shares the trial held by a storage.
+    ///
+    /// Use this constructor when retrieving trials from a storage (e.g., `get_trials`,
+    /// `best_trials`). Nothing is copied: the trial is shared through the `Arc`, and category
+    /// labels are looked up in the storage on demand.
+    pub fn from_storage(storage: Arc<RwLock<dyn Storage>>, trial: &Arc<PersistedTrial>) -> Self {
+        PyPersistedTrial {
+            trial: Arc::clone(trial),
+            storage: Some(storage),
             study_attrs: None,
         }
     }
 
     /// Returns a copy of the trial, e.g. to pass it to a storage as a template.
     pub fn to_persisted_trial(&self) -> PyResult<PersistedTrial> {
-        self.with_trial(|t| Ok(t.clone()))
+        Ok(PersistedTrial::clone(&self.trial))
     }
 
     pub fn with_trial<R>(&self, f: impl FnOnce(&PersistedTrial) -> PyResult<R>) -> PyResult<R> {
-        match &self.source {
-            PyPersistedTrialSource::Owned(trial) => f(trial.as_ref()),
-            PyPersistedTrialSource::StorageBacked {
-                storage, trial_id, ..
-            } => {
-                let guard = storage
-                    .read()
-                    .map_err(|_| PyRuntimeError::new_err("Failed to acquire the storage guard"))?;
-                let trial = guard
-                    .get_cached_trial(*trial_id)
-                    .map_err(err_to_exceptions)?;
-                f(trial)
-            }
-        }
+        f(&self.trial)
     }
 
     fn collect_params(&self) -> PyResult<(u32, TrialParams)> {
@@ -522,17 +504,15 @@ impl PyPersistedTrial {
         if let Some(attrs) = &self.study_attrs {
             return Ok(get_category_labels(attrs, param_name, cardinality));
         }
-        match &self.source {
-            PyPersistedTrialSource::StorageBacked { storage, .. } => {
-                let mut guard = storage
-                    .write()
-                    .map_err(|_| PyRuntimeError::new_err("Failed to acquire the storage guard"))?;
-                guard
-                    .get_category_labels(study_id, param_name, cardinality)
-                    .map_err(err_to_exceptions)
-            }
-            PyPersistedTrialSource::Owned(_) => Ok(None),
-        }
+        let Some(storage) = &self.storage else {
+            return Ok(None);
+        };
+        let mut guard = storage
+            .write()
+            .map_err(|_| PyRuntimeError::new_err("Failed to acquire the storage guard"))?;
+        guard
+            .get_category_labels(study_id, param_name, cardinality)
+            .map_err(err_to_exceptions)
     }
 }
 #[allow(non_local_definitions)]
@@ -583,34 +563,22 @@ impl PyPersistedTrial {
 
     #[getter(_trial_id)]
     fn id(&self) -> PyResult<u32> {
-        match &self.source {
-            PyPersistedTrialSource::Owned(trial) => Ok(trial.id),
-            PyPersistedTrialSource::StorageBacked { trial_id, .. } => Ok(*trial_id),
-        }
+        Ok(self.trial.id)
     }
 
     #[getter]
     fn study_id(&self) -> PyResult<u32> {
-        match &self.source {
-            PyPersistedTrialSource::Owned(trial) => Ok(trial.study_id),
-            PyPersistedTrialSource::StorageBacked { study_id, .. } => Ok(*study_id),
-        }
+        Ok(self.trial.study_id)
     }
 
     #[getter]
     fn number(&self) -> PyResult<u32> {
-        match &self.source {
-            PyPersistedTrialSource::Owned(trial) => Ok(trial.number),
-            PyPersistedTrialSource::StorageBacked { number, .. } => Ok(*number),
-        }
+        Ok(self.trial.number)
     }
 
     #[getter]
     fn state(&self) -> PyResult<PyTrialState> {
-        match &self.source {
-            PyPersistedTrialSource::Owned(trial) => Ok(trial_state_from_ref(&trial.state_values)),
-            PyPersistedTrialSource::StorageBacked { state, .. } => Ok(state.clone()),
-        }
+        Ok(trial_state_from_ref(&self.trial.state_values))
     }
 
     #[getter]
@@ -701,52 +669,23 @@ impl PyPersistedTrial {
 
     #[getter]
     fn user_attrs(&self) -> PyResult<AttrsDictView> {
-        match &self.source {
-            PyPersistedTrialSource::Owned(trial) => {
-                Ok(AttrsDictView::from_trial(trial.as_ref(), AttrKind::User))
-            }
-            PyPersistedTrialSource::StorageBacked {
-                storage, trial_id, ..
-            } => Ok(AttrsDictView::from_storage(
-                storage.clone(),
-                *trial_id,
-                AttrKind::User,
-            )),
-        }
+        Ok(AttrsDictView::from_trial(
+            Arc::clone(&self.trial),
+            AttrKind::User,
+        ))
     }
 
     #[getter]
     fn system_attrs(&self) -> PyResult<AttrsDictView> {
-        match &self.source {
-            PyPersistedTrialSource::Owned(trial) => {
-                Ok(AttrsDictView::from_trial(trial.as_ref(), AttrKind::System))
-            }
-            PyPersistedTrialSource::StorageBacked {
-                storage, trial_id, ..
-            } => Ok(AttrsDictView::from_storage(
-                storage.clone(),
-                *trial_id,
-                AttrKind::System,
-            )),
-        }
+        Ok(AttrsDictView::from_trial(
+            Arc::clone(&self.trial),
+            AttrKind::System,
+        ))
     }
 
     #[getter]
     fn constraints(&self) -> PyResult<HashMap<String, f64>> {
-        match &self.source {
-            PyPersistedTrialSource::Owned(trial) => trial.constraints().map_err(err_to_exceptions),
-            PyPersistedTrialSource::StorageBacked {
-                storage, trial_id, ..
-            } => {
-                let guard = storage.read().map_err(|e| {
-                    PyRuntimeError::new_err(format!("Failed to acquire the storage guard: {e:?}"))
-                })?;
-                guard
-                    .get_cached_trial(*trial_id)
-                    .and_then(|trial| trial.constraints())
-                    .map_err(err_to_exceptions)
-            }
-        }
+        self.trial.constraints().map_err(err_to_exceptions)
     }
 
     fn __repr__(slf: &Bound<'_, Self>) -> PyResult<String> {

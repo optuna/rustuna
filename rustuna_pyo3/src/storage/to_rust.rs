@@ -511,7 +511,7 @@ impl Storage for ToRustStorage {
     fn create_new_trial(
         &mut self,
         study_id: u32,
-    ) -> rustuna_core::Result<&rustuna_core::trial::PersistedTrial> {
+    ) -> rustuna_core::Result<&Arc<rustuna_core::trial::PersistedTrial>> {
         self.sync_study_from_id(study_id, false)?;
         let src_study_id =
             self.cache_study_to_src_study
@@ -536,7 +536,7 @@ impl Storage for ToRustStorage {
         &mut self,
         study_id: u32,
         template: &PersistedTrial,
-    ) -> rustuna_core::Result<&rustuna_core::trial::PersistedTrial> {
+    ) -> rustuna_core::Result<&Arc<rustuna_core::trial::PersistedTrial>> {
         self.sync_study_from_id(study_id, false)?;
         let src_study_id =
             *self
@@ -649,7 +649,7 @@ impl Storage for ToRustStorage {
     fn get_trials(
         &mut self,
         study_id: u32,
-    ) -> rustuna_core::Result<&Vec<Option<rustuna_core::trial::PersistedTrial>>> {
+    ) -> rustuna_core::Result<&Vec<Option<Arc<rustuna_core::trial::PersistedTrial>>>> {
         // Ensure study mapping exists before sync_trials, which requires cache_study_to_src_study.
         self.sync_study_from_id(study_id, false)?;
         self.sync_trials(study_id)?;
@@ -668,7 +668,7 @@ impl Storage for ToRustStorage {
     fn get_trial(
         &mut self,
         trial_id: u32,
-    ) -> rustuna_core::Result<&rustuna_core::trial::PersistedTrial> {
+    ) -> rustuna_core::Result<&Arc<rustuna_core::trial::PersistedTrial>> {
         self.sync_all_trials()?;
         self.cache.get_trial(trial_id)
     }
@@ -681,7 +681,7 @@ impl Storage for ToRustStorage {
     fn get_cached_trial(
         &self,
         trial_id: u32,
-    ) -> rustuna_core::Result<&rustuna_core::trial::PersistedTrial> {
+    ) -> rustuna_core::Result<&Arc<rustuna_core::trial::PersistedTrial>> {
         self.cache.get_cached_trial(trial_id)
     }
 
@@ -851,7 +851,7 @@ impl PyToRustStorage {
         states: Option<Vec<PyTrialState>>,
     ) -> PyResult<Vec<PyPersistedTrial>> {
         let storage: Arc<RwLock<dyn Storage>> = self.storage.clone();
-        let trials = py.detach(|| -> PyResult<Vec<Option<PersistedTrial>>> {
+        let trials = py.detach(|| -> PyResult<Vec<Option<Arc<PersistedTrial>>>> {
             let mut guard = storage.write().map_err(|e| {
                 PyRuntimeError::new_err(format!("Failed to acquire the storage guard: {e:?}"))
             })?;

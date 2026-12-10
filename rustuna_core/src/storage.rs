@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::attr::{
     category_labels_to_attrs, get_category_labels, AttrFormat, AttrKey, Attrs, CategoryLabel,
@@ -35,7 +36,7 @@ pub trait Storage: Send + Sync {
     ///
     /// Newly created trials are expected to start in [`TrialStateValues::Running`] unless they
     /// are created from a template.
-    fn create_new_trial(&mut self, study_id: u32) -> Result<&PersistedTrial>;
+    fn create_new_trial(&mut self, study_id: u32) -> Result<&Arc<PersistedTrial>>;
     /// Creates a new trial by copying a template.
     ///
     /// This is used by features such as queued trials and `Study::add_trial`.
@@ -43,7 +44,7 @@ pub trait Storage: Send + Sync {
         &mut self,
         study_id: u32,
         template: &PersistedTrial,
-    ) -> Result<&PersistedTrial>;
+    ) -> Result<&Arc<PersistedTrial>>;
     /// Records a suggested parameter in internal representation.
     ///
     /// Implementations should reject incompatible distributions for the same parameter name
@@ -84,9 +85,9 @@ pub trait Storage: Send + Sync {
     /// Returns all trials that belong to a study.
     ///
     /// Trials are expected to be ordered by their trial number.
-    fn get_trials(&mut self, study_id: u32) -> Result<&Vec<Option<PersistedTrial>>>;
+    fn get_trials(&mut self, study_id: u32) -> Result<&Vec<Option<Arc<PersistedTrial>>>>;
     /// Returns a trial by ID.
-    fn get_trial(&mut self, trial_id: u32) -> Result<&PersistedTrial>;
+    fn get_trial(&mut self, trial_id: u32) -> Result<&Arc<PersistedTrial>>;
     // Design Note:
     // get_cached_* methods always return references from the in-memory cache without
     // synchronizing with backends. These methods are separate from get_* to allow
@@ -94,7 +95,7 @@ pub trait Storage: Send + Sync {
     /// Returns a cached trial reference without synchronizing external backends.
     ///
     /// This method is intended for read-only cache hits under a shared lock.
-    fn get_cached_trial(&self, trial_id: u32) -> Result<&PersistedTrial>;
+    fn get_cached_trial(&self, trial_id: u32) -> Result<&Arc<PersistedTrial>>;
     /// Returns the trial number for a trial ID.
     fn get_trial_number_from_id(&mut self, trial_id: u32) -> Result<u32>;
     // Design Note:
@@ -185,7 +186,7 @@ pub struct InMemoryStorageOptions {
 #[derive(Default)]
 pub struct InMemoryStorage {
     studies: Vec<PersistedStudy>,
-    trials: HashMap<u32, Vec<Option<PersistedTrial>>>,
+    trials: HashMap<u32, Vec<Option<Arc<PersistedTrial>>>>,
     trial_id_number_map: TrialIdNumberHashMap,
     study_caches: HashMap<u32, StudyCache>,
     next_study_id: u32,
@@ -258,7 +259,7 @@ impl InMemoryStorage {
         study_id: u32,
         trial_id: u32,
         number: u32,
-    ) -> Result<&PersistedTrial> {
+    ) -> Result<&Arc<PersistedTrial>> {
         let trials = get_mut_trials_by_study_id(&mut self.trials, study_id)?;
         let trials_len = trials.len() as u32;
         if number > trials_len {
@@ -275,7 +276,7 @@ impl InMemoryStorage {
             return Err(Error::new(ErrorKind::StorageError));
         }
         let trial = PersistedTrial::new(trial_id, study_id, number);
-        trials.push(Some(trial));
+        trials.push(Some(Arc::new(trial)));
         self.trial_id_number_map.insert(study_id, trial_id, number);
         if trial_id >= self.next_trial_id {
             self.next_trial_id = trial_id + 1;
@@ -297,24 +298,25 @@ impl InMemoryStorage {
                 .get_mut(trial_number as usize)
                 .and_then(Option::as_mut),
         )?;
+        let trial = Arc::make_mut(trial);
         trial.datetime_start = datetime_start;
         trial.datetime_complete = datetime_complete;
         Ok(())
     }
 }
 fn get_trials_by_study_id(
-    all_trials: &HashMap<u32, Vec<Option<PersistedTrial>>>,
+    all_trials: &HashMap<u32, Vec<Option<Arc<PersistedTrial>>>>,
     study_id: u32,
-) -> Result<&Vec<Option<PersistedTrial>>> {
+) -> Result<&Vec<Option<Arc<PersistedTrial>>>> {
     let trials = all_trials
         .get(&study_id)
         .ok_or(Error::new(ErrorKind::StudyNotFound))?;
     Ok(trials)
 }
 fn get_mut_trials_by_study_id(
-    all_trials: &mut HashMap<u32, Vec<Option<PersistedTrial>>>,
+    all_trials: &mut HashMap<u32, Vec<Option<Arc<PersistedTrial>>>>,
     study_id: u32,
-) -> Result<&mut Vec<Option<PersistedTrial>>> {
+) -> Result<&mut Vec<Option<Arc<PersistedTrial>>>> {
     let trials = all_trials
         .get_mut(&study_id)
         .ok_or(Error::new(ErrorKind::StudyNotFound))?;
@@ -370,14 +372,14 @@ impl Storage for InMemoryStorage {
         Ok(())
     }
 
-    fn create_new_trial(&mut self, study_id: u32) -> Result<&PersistedTrial> {
+    fn create_new_trial(&mut self, study_id: u32) -> Result<&Arc<PersistedTrial>> {
         let trials = get_mut_trials_by_study_id(&mut self.trials, study_id)?;
         let trial_id = self.next_trial_id;
         self.next_trial_id += 1;
         let number = trials.len() as u32;
         let mut trial = PersistedTrial::new(trial_id, study_id, number);
         trial.datetime_start = Some(now_naive_utc());
-        trials.push(Some(trial));
+        trials.push(Some(Arc::new(trial)));
         self.trial_id_number_map.insert(study_id, trial_id, number);
         discarded_if_none(trials[number as usize].as_ref())
     }
@@ -386,7 +388,7 @@ impl Storage for InMemoryStorage {
         &mut self,
         study_id: u32,
         template: &PersistedTrial,
-    ) -> Result<&PersistedTrial> {
+    ) -> Result<&Arc<PersistedTrial>> {
         let trials = get_mut_trials_by_study_id(&mut self.trials, study_id)?;
         let trial_id = self.next_trial_id;
         self.next_trial_id += 1;
@@ -396,7 +398,7 @@ impl Storage for InMemoryStorage {
         trial.id = trial_id;
         trial.study_id = study_id;
         trial.number = number;
-        trials.push(Some(trial));
+        trials.push(Some(Arc::new(trial)));
         self.trial_id_number_map.insert(study_id, trial_id, number);
         discarded_if_none(trials[number as usize].as_ref())
     }
@@ -416,6 +418,8 @@ impl Storage for InMemoryStorage {
                 .and_then(Option::as_mut),
         )?;
         check_trial_is_updatable(trial)?;
+        // Copy-on-write: trials handed out by `get_trials` keep their snapshot.
+        let trial = Arc::make_mut(trial);
 
         // Check param distribution compatibility with previous trial(s).
         let study_distributions = &mut self
@@ -448,6 +452,8 @@ impl Storage for InMemoryStorage {
                 .and_then(Option::as_mut),
         )?;
         check_trial_is_updatable(trial)?;
+        // Copy-on-write: trials handed out by `get_trials` keep their snapshot.
+        let trial = Arc::make_mut(trial);
         trial.datetime_complete = if matches!(
             state_values,
             TrialStateValues::Complete(_) | TrialStateValues::Pruned | TrialStateValues::Fail
@@ -473,6 +479,8 @@ impl Storage for InMemoryStorage {
                 .and_then(Option::as_mut),
         )?;
         check_trial_is_updatable(trial)?;
+        // Copy-on-write: trials handed out by `get_trials` keep their snapshot.
+        let trial = Arc::make_mut(trial);
         trial.intermediate_values.extend(intermediate_values);
         Ok(())
     }
@@ -499,15 +507,15 @@ impl Storage for InMemoryStorage {
             .ok_or(Error::new(ErrorKind::AttrNotFound))
     }
 
-    fn get_trials(&mut self, study_id: u32) -> Result<&Vec<Option<PersistedTrial>>> {
+    fn get_trials(&mut self, study_id: u32) -> Result<&Vec<Option<Arc<PersistedTrial>>>> {
         get_trials_by_study_id(&self.trials, study_id)
     }
 
-    fn get_trial(&mut self, trial_id: u32) -> Result<&PersistedTrial> {
+    fn get_trial(&mut self, trial_id: u32) -> Result<&Arc<PersistedTrial>> {
         self.get_cached_trial(trial_id)
     }
 
-    fn get_cached_trial(&self, trial_id: u32) -> Result<&PersistedTrial> {
+    fn get_cached_trial(&self, trial_id: u32) -> Result<&Arc<PersistedTrial>> {
         let (study_id, trial_number) =
             get_study_id_trial_number_by_trial_id(&self.trial_id_number_map, trial_id)?;
         let trial = discarded_if_none(
@@ -588,6 +596,8 @@ impl Storage for InMemoryStorage {
                 .and_then(Option::as_mut),
         )?;
         check_trial_is_updatable(trial)?;
+        // Copy-on-write: trials handed out by `get_trials` keep their snapshot.
+        let trial = Arc::make_mut(trial);
         for (key, value) in attrs {
             if error_on_overwrite && trial.attrs.contains_key(&key) {
                 return Err(Error::new(ErrorKind::AttrOverwriteNotAllowed));
@@ -947,6 +957,60 @@ mod tests {
         assert!(storage.may_omit_trials());
         let err = storage.get_trial(trial0_id).unwrap_err();
         assert!(matches!(err.kind, ErrorKind::TrialDiscarded));
+        Ok(())
+    }
+
+    #[test]
+    fn discarded_trial_is_kept_alive_only_by_its_holders() -> Result<()> {
+        let mut storage = InMemoryStorage::new_with_option(InMemoryStorageOptions {
+            apply_discard: true,
+            ..Default::default()
+        });
+        let study_id = storage
+            .create_new_study("study", vec![Direction::Minimize])?
+            .id;
+        let trial_id = storage.create_new_trial(study_id)?.id;
+        let key = AttrKey::User("foo".into());
+        storage.set_trial_attrs(
+            trial_id,
+            Attrs::from([(key.clone(), "bar".to_string())]),
+            false,
+        )?;
+        storage.set_trial_state_values(trial_id, TrialStateValues::Complete(vec![1.0]))?;
+
+        // Handing a trial out shares it with the storage instead of copying it.
+        let held = Arc::clone(storage.get_trials(study_id)?[0].as_ref().unwrap());
+        let weak = Arc::downgrade(&held);
+        assert_eq!(Arc::strong_count(&held), 2);
+
+        storage.discard_trials(&[trial_id])?;
+        assert!(storage.get_trials(study_id)?[0].is_none());
+
+        // The storage dropped its reference, yet the holder can still read the trial.
+        assert_eq!(Arc::strong_count(&held), 1);
+        assert_eq!(held.attrs.get(&key).map(String::as_str), Some("bar"));
+
+        // Releasing the last holder frees the trial.
+        drop(held);
+        assert!(weak.upgrade().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn updating_a_shared_trial_leaves_the_snapshot_untouched() -> Result<()> {
+        let mut storage = InMemoryStorage::new();
+        let study_id = storage
+            .create_new_study("study", vec![Direction::Minimize])?
+            .id;
+        let trial_id = storage.create_new_trial(study_id)?.id;
+
+        let snapshot = Arc::clone(storage.get_trial(trial_id)?);
+        storage.set_trial_state_values(trial_id, TrialStateValues::Complete(vec![1.0]))?;
+
+        assert!(matches!(snapshot.state_values, TrialStateValues::Running));
+        let latest = storage.get_trial(trial_id)?;
+        assert!(matches!(latest.state_values, TrialStateValues::Complete(_)));
+        assert!(!Arc::ptr_eq(&snapshot, latest));
         Ok(())
     }
 
