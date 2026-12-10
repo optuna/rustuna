@@ -192,3 +192,103 @@ def test_may_omit_trials_follows_apply_discard(
         trial_id = storage.create_new_trial(study.id)._trial_id
         storage.discard_trials([trial_id])
         assert storage.may_omit_trials() is apply_discard
+
+
+def _create_discardable_storage(storage_name: str, workdir: str) -> StorageProtocol:
+    if storage_name == "inmemory":
+        return rustuna.storages.InMemoryStorage(apply_discard=True)
+    if storage_name == "sqlite3":
+        return rustuna.storages.SQLite3Storage(f"{workdir}/test.db", apply_discard=True)
+    return rustuna.storages.JournalFileStorage(
+        f"{workdir}/test.journal", apply_discard=True
+    )
+
+
+def _run_trials(study: rustuna.Study, n_trials: int) -> None:
+    for i in range(n_trials):
+        trial = study.ask()
+        trial.suggest_float("x", 0, 1)
+        trial.suggest_categorical("c", ["a", "b"])
+        trial.set_user_attr("foo", {"index": i})
+        study.tell(trial.number, float(i))
+
+
+@pytest.mark.parametrize("storage_name", ["inmemory", "sqlite3", "journal-file"])
+@pytest.mark.parametrize("via_study", [False, True])
+def test_trials_stay_readable_after_discard(storage_name: str, via_study: bool) -> None:
+    with tempfile.TemporaryDirectory() as workdir:
+        storage = _create_discardable_storage(storage_name, workdir)
+        study = rustuna.create_study(storage=storage)
+        _run_trials(study, 3)
+
+        if via_study:
+            trials = study.get_trials()
+        else:
+            trials = storage.get_trials(study._study_id)
+        user_attrs_view = trials[0].user_attrs
+        storage.discard_trials([t._trial_id for t in trials[:2]])
+
+        # The storage no longer serves the discarded trials...
+        assert [t.number for t in study.get_trials()] == [2]
+        with pytest.raises(rustuna.exceptions.TrialDiscarded):
+            storage.get_trial(trials[0]._trial_id)
+
+        # ...but the trials fetched before the discard keep their contents.
+        assert user_attrs_view["foo"] == {"index": 0}
+        for i, trial in enumerate(trials):
+            assert trial.number == i
+            assert trial.state == rustuna.trial.TrialState.COMPLETE
+            assert trial.value == float(i)
+            assert trial.user_attrs["foo"] == {"index": i}
+            assert dict(trial.system_attrs) == {}
+            assert set(trial.params) == {"x", "c"}
+            assert trial.params["c"] in ("a", "b")
+            assert set(trial.distributions) == {"x", "c"}
+            assert trial.datetime_complete is not None
+            assert "number=" in repr(trial)
+
+
+@pytest.mark.parametrize("storage_name", ["sqlite3", "journal-file"])
+def test_trials_stay_readable_after_discard_by_another_storage(
+    storage_name: str,
+) -> None:
+    with tempfile.TemporaryDirectory() as workdir:
+        storage = _create_discardable_storage(storage_name, workdir)
+        study = rustuna.create_study(storage=storage, study_name="shared")
+        _run_trials(study, 3)
+        trials = study.get_trials()
+
+        # Stands in for another worker discarding old trials.
+        other = _create_discardable_storage(storage_name, workdir)
+        other_study = rustuna.load_study(storage=other, study_name="shared")
+        other.discard_trials([t._trial_id for t in other_study.get_trials()[:2]])
+
+        # Reading again picks up the discard made through the other storage.
+        assert [t.number for t in study.get_trials()] == [2]
+        for i, trial in enumerate(trials):
+            assert trial.user_attrs["foo"] == {"index": i}
+            assert set(trial.params) == {"x", "c"}
+
+
+@pytest.mark.parametrize("storage_name", ["inmemory", "sqlite3", "journal-file"])
+def test_fetched_trial_is_a_snapshot(storage_name: str) -> None:
+    with tempfile.TemporaryDirectory() as workdir:
+        storage = _create_discardable_storage(storage_name, workdir)
+        study = rustuna.create_study(storage=storage)
+        trial = study.ask()
+        trial.set_user_attr("before", 1)
+
+        (snapshot,) = study.get_trials()
+        trial.suggest_float("x", 0, 1)
+        trial.set_user_attr("after", 2)
+        study.tell(trial.number, 1.0)
+
+        # Like Optuna's FrozenTrial, a fetched trial does not follow later updates.
+        assert snapshot.state == rustuna.trial.TrialState.RUNNING
+        assert dict(snapshot.user_attrs) == {"before": 1}
+        assert snapshot.params == {}
+
+        (latest,) = study.get_trials()
+        assert latest.state == rustuna.trial.TrialState.COMPLETE
+        assert dict(latest.user_attrs) == {"before": 1, "after": 2}
+        assert set(latest.params) == {"x"}

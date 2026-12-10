@@ -56,7 +56,8 @@ impl JsStudy {
         };
         let trial = JsPersistedTrial::new(
             trials[number as usize]
-                .clone()
+                .as_deref()
+                .cloned()
                 .ok_or_else(|| JsError::new("Trial is missing"))?,
             study_attrs,
         );

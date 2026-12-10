@@ -217,7 +217,7 @@ impl NsgaiiSampler {
             )
         })
     }
-    fn rebuild_generation_cache(&self, trials: &[Option<PersistedTrial>]) -> Result<()> {
+    fn rebuild_generation_cache(&self, trials: &[Option<Arc<PersistedTrial>>]) -> Result<()> {
         let mut generation_to_numbers = self.generation_to_numbers.write().unwrap();
         generation_to_numbers.clear();
         let generation_key = AttrKey::System("generation".into());
@@ -244,7 +244,7 @@ impl NsgaiiSampler {
 
     /// Encodes a list of trial numbers as a JSON array of trial IDs for persistence.
     fn encode_parent_trial_ids(
-        trials: &[Option<PersistedTrial>],
+        trials: &[Option<Arc<PersistedTrial>>],
         population_numbers: &[u32],
     ) -> Result<String> {
         let trial_ids = population_numbers
@@ -304,7 +304,7 @@ impl NsgaiiSampler {
     fn select_elite_population_numbers(
         &self,
         ctx: &Context,
-        trials: &[Option<PersistedTrial>],
+        trials: &[Option<Arc<PersistedTrial>>],
         population_numbers: &[u32],
     ) -> Result<Vec<u32>> {
         let population_numbers_per_rank = fast_non_dominated_sort(ctx, trials, population_numbers)?;
@@ -323,7 +323,7 @@ impl NsgaiiSampler {
         }
         Ok(elite_population_numbers)
     }
-    fn get_child_generation(&self, trials: &[Option<PersistedTrial>]) -> Result<u32> {
+    fn get_child_generation(&self, trials: &[Option<Arc<PersistedTrial>>]) -> Result<u32> {
         // TODO: Incrementally sync trials completed by other workers without a full rescan.
         if self.generation_to_numbers.read().unwrap().is_empty() {
             self.rebuild_generation_cache(trials)?;
@@ -350,7 +350,7 @@ impl NsgaiiSampler {
     fn get_parent_population_numbers(
         &self,
         ctx: &Context,
-        trials: &[Option<PersistedTrial>],
+        trials: &[Option<Arc<PersistedTrial>>],
         child_generation: u32,
         cached_parent: Option<(u32, Vec<u32>)>,
     ) -> Result<(u32, Vec<u32>, Attrs)> {
@@ -701,7 +701,7 @@ fn constrained_dominates(
 
 fn fast_non_dominated_sort(
     ctx: &Context,
-    trials: &[Option<PersistedTrial>],
+    trials: &[Option<Arc<PersistedTrial>>],
     population_numbers: &[u32],
 ) -> Result<Vec<Vec<u32>>> {
     let n = population_numbers.len();
@@ -711,7 +711,7 @@ fn fast_non_dominated_sort(
         .map(|i| {
             trials
                 .get(*i as usize)
-                .and_then(|trial| trial.as_ref())
+                .and_then(|trial| trial.as_deref())
                 .ok_or_else(|| Error::new(ErrorKind::TrialDiscarded))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -785,7 +785,7 @@ fn fast_non_dominated_sort(
 
 fn calc_crowding_distance(
     ctx: &Context,
-    trials: &[Option<PersistedTrial>],
+    trials: &[Option<Arc<PersistedTrial>>],
     population_numbers: &[u32],
 ) -> Result<Vec<(u32, f64)>> {
     let population_values = population_numbers
@@ -846,7 +846,7 @@ fn calc_crowding_distance(
 
 fn crowding_distance_sort(
     ctx: &Context,
-    trials: &[Option<PersistedTrial>],
+    trials: &[Option<Arc<PersistedTrial>>],
     population_numbers: Vec<u32>,
 ) -> Result<Vec<u32>> {
     let mut population_and_distance = calc_crowding_distance(ctx, trials, &population_numbers)?;

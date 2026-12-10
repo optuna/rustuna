@@ -140,7 +140,7 @@ pub(crate) fn get_filtered_trials(
             (TrialStateValues::Complete(values), None) => values.iter().all(|v| v.is_finite()),
             _ => false,
         })
-        .cloned()
+        .map(|t| PersistedTrial::clone(t))
         .collect::<Vec<_>>();
     Ok(completed_trials)
 }

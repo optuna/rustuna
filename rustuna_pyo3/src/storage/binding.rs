@@ -266,16 +266,13 @@ impl StorageBinding {
             let mut guard = self.storage.write().map_err(|e| {
                 PyRuntimeError::new_err(format!("Failed to acquire the storage guard: {e:?}"))
             })?;
-            let trial = guard
-                .get_trial(trial_id)
-                .map_err(err_to_exceptions)?
-                .clone();
+            let trial = Arc::clone(guard.get_trial(trial_id).map_err(err_to_exceptions)?);
             let study_attrs = guard
                 .get_study(trial.study_id)
                 .map_err(err_to_exceptions)?
                 .attrs
                 .clone();
-            Ok(PyPersistedTrial::new(trial, study_attrs))
+            Ok(PyPersistedTrial::new_shared(trial, study_attrs))
         })
     }
 
