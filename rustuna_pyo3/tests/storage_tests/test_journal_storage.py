@@ -247,7 +247,7 @@ def test_journal_file_storage_releases_a_stale_lock(
     with tempfile.TemporaryDirectory() as workdir:
         file_path = f"{workdir}/test.journal"
         with pytest.warns(UserWarning, match="grace_period"):
-            lock_obj = lock_class(file_path, grace_period=0.1)
+            lock_obj = lock_class(file_path, grace_period=1)
         storage = rustuna.storages.JournalFileStorage(file_path, lock_obj=lock_obj)
         _create_stale_lock(lock_class, file_path)
 
@@ -271,10 +271,10 @@ def test_journal_file_lock_acquire_and_release(
 
 
 @pytest.mark.parametrize("lock_class", [JournalFileSymlinkLock, JournalFileOpenLock])
-@pytest.mark.parametrize("grace_period", [0, -1, float("nan"), float("inf")])
+@pytest.mark.parametrize("grace_period", [0, -1])
 def test_journal_file_lock_rejects_invalid_grace_period(
     lock_class: type[JournalFileSymlinkLock] | type[JournalFileOpenLock],
-    grace_period: float,
+    grace_period: int,
 ) -> None:
     with pytest.raises(ValueError, match="grace_period"):
         lock_class("test.journal", grace_period=grace_period)

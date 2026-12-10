@@ -16,22 +16,16 @@ use crate::study::{PyDirection, PyPersistedStudy};
 use crate::trial::{PyPersistedTrial, PyTrialState};
 
 /// Validates `grace_period` in the same way as Optuna's journal file locks.
-fn parse_grace_period(py: Python<'_>, grace_period: Option<f64>) -> PyResult<Option<Duration>> {
+fn parse_grace_period(py: Python<'_>, grace_period: Option<i64>) -> PyResult<Option<Duration>> {
     let Some(secs) = grace_period else {
         return Ok(None);
     };
-    // `!(secs > 0.0)` also rejects NaN.
-    let duration = if secs > 0.0 {
-        Duration::try_from_secs_f64(secs).ok()
-    } else {
-        None
-    };
-    let Some(duration) = duration else {
+    if secs <= 0 {
         return Err(PyValueError::new_err(
-            "The value of `grace_period` should be a positive number.",
+            "The value of `grace_period` should be a positive integer.",
         ));
-    };
-    if secs < 3.0 {
+    }
+    if secs < 3 {
         PyErr::warn(
             py,
             &py.get_type::<PyUserWarning>(),
@@ -39,7 +33,7 @@ fn parse_grace_period(py: Python<'_>, grace_period: Option<f64>) -> PyResult<Opt
             1,
         )?;
     }
-    Ok(Some(duration))
+    Ok(Some(Duration::from_secs(secs as u64)))
 }
 
 fn lock_error(err: Error) -> PyErr {
@@ -62,8 +56,8 @@ pub struct PyJournalFileSymlinkLock {
 #[pymethods]
 impl PyJournalFileSymlinkLock {
     #[new]
-    #[pyo3(signature = (filepath, grace_period = Some(30.0)))]
-    fn py_new(py: Python<'_>, filepath: &str, grace_period: Option<f64>) -> PyResult<Self> {
+    #[pyo3(signature = (filepath, grace_period = Some(30)))]
+    fn py_new(py: Python<'_>, filepath: &str, grace_period: Option<i64>) -> PyResult<Self> {
         let grace_period = parse_grace_period(py, grace_period)?;
         #[cfg(unix)]
         {
@@ -100,8 +94,8 @@ pub struct PyJournalFileOpenLock {
 #[pymethods]
 impl PyJournalFileOpenLock {
     #[new]
-    #[pyo3(signature = (filepath, grace_period = Some(30.0)))]
-    fn py_new(py: Python<'_>, filepath: &str, grace_period: Option<f64>) -> PyResult<Self> {
+    #[pyo3(signature = (filepath, grace_period = Some(30)))]
+    fn py_new(py: Python<'_>, filepath: &str, grace_period: Option<i64>) -> PyResult<Self> {
         let grace_period = parse_grace_period(py, grace_period)?;
         Ok(PyJournalFileOpenLock {
             inner: JournalFileOpenLock::with_grace_period(filepath, grace_period),
